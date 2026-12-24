@@ -1,0 +1,5 @@
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keep class com.termux.** { *; }
+-keep class com.minetallest.openmi.data.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

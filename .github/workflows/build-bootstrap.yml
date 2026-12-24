@@ -1,0 +1,406 @@
+name: Build Custom Termux Bootstrap (app.openmi)
+
+on:
+  workflow_dispatch:
+    inputs:
+      architectures:
+        description: "Comma-separated Termux architectures (aarch64,arm)"
+        required: false
+        default: "aarch64"
+      extra_packages:
+        description: "Extra packages bundled into the bootstrap (nano & unzip are already in base; curl auto-resolves to libcurl)"
+        required: false
+        default: "git,libcurl,jq,zip"
+      termux_packages_ref:
+        description: "termux/termux-packages branch, tag, or commit SHA (pin a SHA to reuse cached base builds)"
+        required: false
+        default: "master"
+      publish_release:
+        description: "Publish archives to the bootstrap-latest GitHub Release"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  # ============================================================================
+  # PART 1: Preflight (~30s)
+  # Pins termux-packages SHA, validates all package names (resolving subpackages
+  # like curl -> libcurl), and fails fast before any heavy Docker compile starts.
+  # ============================================================================
+  preflight:
+    name: "1. Preflight & Validate"
+    runs-on: ubuntu-24.04
+    outputs:
+      termux_sha: ${{ steps.pin.outputs.sha }}
+      termux_sha_short: ${{ steps.pin.outputs.sha_short }}
+      arch_matrix: ${{ steps.arch.outputs.matrix }}
+      base_packages: ${{ steps.resolve.outputs.base_packages }}
+      resolved_extras: ${{ steps.resolve.outputs.resolved_extras }}
+      has_extras: ${{ steps.resolve.outputs.has_extras }}
+      extras_hash: ${{ steps.hash.outputs.extras_hash }}
+    steps:
+      - name: Checkout Openmi-Android scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/bootstrap
+
+      - name: Checkout termux-packages
+        uses: actions/checkout@v4
+        with:
+          repository: termux/termux-packages
+          ref: ${{ github.event.inputs.termux_packages_ref || 'master' }}
+          path: termux-packages
+          fetch-depth: 1
+
+      - name: Pin termux-packages commit SHA
+        id: pin
+        working-directory: termux-packages
+        run: |
+          SHA="$(git rev-parse HEAD)"
+          SHA_SHORT="${SHA:0:12}"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "sha_short=${SHA_SHORT}" >> "$GITHUB_OUTPUT"
+          echo "Pinned termux-packages commit: ${SHA}"
+          {
+            echo "## Openmi Bootstrap Build Plan"
+            echo ""
+            echo "- **termux-packages SHA:** \`${SHA}\` (pass this to \`termux_packages_ref\` to reuse cache)"
+            echo "- **Architectures:** \`${{ github.event.inputs.architectures || 'aarch64' }}\`"
+            echo "- **Publish release:** \`${{ github.event.inputs.publish_release }}\`"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Parse architecture matrix
+        id: arch
+        run: |
+          RAW="${{ github.event.inputs.architectures || 'aarch64' }}"
+          MATRIX="$(python3 -c '
+          import json, sys
+          allowed = {"aarch64", "arm", "i686", "x86_64"}
+          archs = [a.strip() for a in sys.argv[1].split(",") if a.strip()]
+          bad = [a for a in archs if a not in allowed]
+          if not archs or bad:
+              sys.exit(f"Invalid architectures: {bad or archs} (allowed: {sorted(allowed)})")
+          print(json.dumps(archs))
+          ' "$RAW")"
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate & resolve packages
+        id: resolve
+        run: |
+          bash scripts/bootstrap/resolve-packages.sh \
+            --termux-dir termux-packages \
+            --extra "${{ github.event.inputs.extra_packages }}"
+
+      - name: Compute extras cache hash
+        id: hash
+        run: |
+          HASH="$(printf '%s' "${{ steps.resolve.outputs.resolved_extras }}" | sha256sum | cut -c1-12)"
+          echo "extras_hash=${HASH}" >> "$GITHUB_OUTPUT"
+
+  # ============================================================================
+  # PART 2: Build Base Packages (cached per arch + termux-packages SHA)
+  # Compiles apt + 29 core Termux packages (~60 min cold, ~30s on cache hit).
+  # ============================================================================
+  build-base:
+    name: "2. Build Base (${{ matrix.arch }})"
+    needs: [preflight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJson(needs.preflight.outputs.arch_matrix) }}
+    steps:
+      - name: Restore cached base state
+        id: base-cache
+        uses: actions/cache@v4
+        with:
+          path: base-cache
+          key: openmi-base-v1-${{ matrix.arch }}-${{ needs.preflight.outputs.termux_sha_short }}
+
+      - name: Cache hit notice
+        if: steps.base-cache.outputs.cache-hit == 'true'
+        run: |
+          echo "Base cache HIT for ${{ matrix.arch }} (${{ needs.preflight.outputs.termux_sha_short }}) — skipping Docker build!"
+          ls -lh base-cache
+          echo "### Base Stage (${{ matrix.arch }}): Cache HIT (skipped compile)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Free disk space on runner
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Checkout Openmi-Android scripts
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/bootstrap
+
+      - name: Checkout pinned termux-packages
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: termux/termux-packages
+          ref: ${{ needs.preflight.outputs.termux_sha }}
+          path: termux-packages
+          fetch-depth: 1
+
+      - name: Configure termux-packages for app.openmi
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        run: bash scripts/bootstrap/configure.sh termux-packages app.openmi
+
+      - name: Compile base packages
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/termux-data"
+          bash scripts/bootstrap/build-stage.sh \
+            --termux-dir termux-packages \
+            --data-dir "$RUNNER_TEMP/termux-data" \
+            --arch "${{ matrix.arch }}" \
+            --stage base \
+            --packages "${{ needs.preflight.outputs.base_packages }}" \
+            --log-dir build-logs
+
+      - name: Upload base build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-base-${{ matrix.arch }}
+          path: build-logs/
+          retention-days: 7
+
+      - name: Archive base sysroot & .deb files
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p base-cache
+          tar --zstd -cf "base-cache/base-sysroot-${{ matrix.arch }}.tar.zst" -C "$RUNNER_TEMP/termux-data" .
+          tar --zstd -cf "base-cache/base-debs-${{ matrix.arch }}.tar.zst" -C termux-packages/output .
+          ls -lh base-cache
+
+      - name: Upload base state for Part 3
+        uses: actions/upload-artifact@v4
+        with:
+          name: base-state-${{ matrix.arch }}
+          path: |
+            base-cache/base-sysroot-${{ matrix.arch }}.tar.zst
+            base-cache/base-debs-${{ matrix.arch }}.tar.zst
+          retention-days: 1
+
+  # ============================================================================
+  # PART 3: Build Extra Packages (reuses Part 2 sysroot & .debs, cached)
+  # Compiles only requested extras (e.g. git, libcurl, jq, zip).
+  # ============================================================================
+  build-extras:
+    name: "3. Build Extras (${{ matrix.arch }})"
+    needs: [preflight, build-base]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJson(needs.preflight.outputs.arch_matrix) }}
+    steps:
+      - name: Restore cached extras .debs
+        id: extras-cache
+        if: needs.preflight.outputs.has_extras == 'true'
+        uses: actions/cache@v4
+        with:
+          path: extras-cache
+          key: openmi-extras-v1-${{ matrix.arch }}-${{ needs.preflight.outputs.termux_sha_short }}-${{ needs.preflight.outputs.extras_hash }}
+
+      - name: Passthrough base .debs when no extras requested
+        if: needs.preflight.outputs.has_extras != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: base-state-${{ matrix.arch }}
+          path: base-in
+
+      - name: Prepare passthrough artifact
+        if: needs.preflight.outputs.has_extras != 'true'
+        run: |
+          mkdir -p extras-cache
+          cp "base-in/base-debs-${{ matrix.arch }}.tar.zst" "extras-cache/final-debs-${{ matrix.arch }}.tar.zst"
+          echo "### Extras Stage (${{ matrix.arch }}): No extra packages requested (using base .debs)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Extras cache hit notice
+        if: needs.preflight.outputs.has_extras == 'true' && steps.extras-cache.outputs.cache-hit == 'true'
+        run: |
+          echo "Extras cache HIT for ${{ matrix.arch }} — skipping Docker build!"
+          ls -lh extras-cache
+          echo "### Extras Stage (${{ matrix.arch }}): Cache HIT (skipped compile)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Free disk space on runner
+        if: needs.preflight.outputs.has_extras == 'true' && steps.extras-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Checkout Openmi-Android scripts
+        if: needs.preflight.outputs.has_extras == 'true' && steps.extras-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/bootstrap
+
+      - name: Checkout pinned termux-packages
+        if: needs.preflight.outputs.has_extras == 'true' && steps.extras-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: termux/termux-packages
+          ref: ${{ needs.preflight.outputs.termux_sha }}
+          path: termux-packages
+          fetch-depth: 1
+
+      - name: Download base state from Part 2
+        if: needs.preflight.outputs.has_extras == 'true' && steps.extras-cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: base-state-${{ matrix.arch }}
+          path: base-in
+
+      - name: Restore base sysroot & .debs
+        if: needs.preflight.outputs.has_extras == 'true' && steps.extras-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/termux-data" termux-packages/output
+          tar --zstd -xf "base-in/base-sysroot-${{ matrix.arch }}.tar.zst" -C "$RUNNER_TEMP/termux-data"
+          tar --zstd -xf "base-in/base-debs-${{ matrix.arch }}.tar.zst" -C termux-packages/output
+          echo "Restored $(find termux-packages/output -name '*.deb' | wc -l) base .deb files"
+
+      - name: Configure termux-packages for app.openmi
+        if: needs.preflight.outputs.has_extras == 'true' && steps.extras-cache.outputs.cache-hit != 'true'
+        run: bash scripts/bootstrap/configure.sh termux-packages app.openmi
+
+      - name: Compile extra packages
+        if: needs.preflight.outputs.has_extras == 'true' && steps.extras-cache.outputs.cache-hit != 'true'
+        run: |
+          bash scripts/bootstrap/build-stage.sh \
+            --termux-dir termux-packages \
+            --data-dir "$RUNNER_TEMP/termux-data" \
+            --arch "${{ matrix.arch }}" \
+            --stage extras \
+            --packages "${{ needs.preflight.outputs.resolved_extras }}" \
+            --log-dir build-logs
+
+      - name: Upload extras build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-extras-${{ matrix.arch }}
+          path: build-logs/
+          retention-days: 7
+
+      - name: Archive final .deb files
+        if: needs.preflight.outputs.has_extras == 'true' && steps.extras-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p extras-cache
+          tar --zstd -cf "extras-cache/final-debs-${{ matrix.arch }}.tar.zst" -C termux-packages/output .
+          ls -lh extras-cache
+
+      - name: Upload final .debs for Part 4
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-debs-${{ matrix.arch }}
+          path: extras-cache/final-debs-${{ matrix.arch }}.tar.zst
+          retention-days: 1
+
+  # ============================================================================
+  # PART 4: Pack, Verify & Publish (~1 min, native Ubuntu — no Docker needed!)
+  # Extracts all .debs, builds SYMLINKS.txt & bootstrap-<arch>.zip, verifies
+  # binaries/prefix, and publishes to the bootstrap-latest GitHub Release.
+  # ============================================================================
+  pack-and-publish:
+    name: "4. Pack, Verify & Publish"
+    needs: [preflight, build-extras]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Openmi-Android scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/bootstrap
+
+      - name: Checkout pinned termux-packages (for properties & second-stage templates)
+        uses: actions/checkout@v4
+        with:
+          repository: termux/termux-packages
+          ref: ${{ needs.preflight.outputs.termux_sha }}
+          path: termux-packages
+          fetch-depth: 1
+
+      - name: Configure termux-packages for app.openmi
+        run: bash scripts/bootstrap/configure.sh termux-packages app.openmi
+
+      - name: Download final .debs artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: final-debs-*
+          path: final-debs
+          merge-multiple: true
+
+      - name: Assemble & verify bootstrap archives
+        run: |
+          mkdir -p bootstrap-out
+          {
+            echo "### Packed Bootstrap Archives"
+            echo ""
+            echo "| Archive | Size | Packages | Symlinks | SHA256 |"
+            echo "| --- | --- | --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          EXPECTED="bash,apt"
+          EXTRAS="${{ needs.preflight.outputs.resolved_extras }}"
+          [[ ",$EXTRAS," == *",git,"* ]] && EXPECTED+=",git"
+          [[ ",$EXTRAS," == *",libcurl,"* ]] && EXPECTED+=",curl"
+          [[ ",$EXTRAS," == *",jq,"* ]] && EXPECTED+=",jq"
+          [[ ",$EXTRAS," == *",zip,"* ]] && EXPECTED+=",zip"
+
+          for archive in final-debs/final-debs-*.tar.zst; do
+            arch="$(basename "$archive" | sed -E 's/^final-debs-(.+)\.tar\.zst$/\1/')"
+            debs_dir="$(mktemp -d)"
+            tar --zstd -xf "$archive" -C "$debs_dir"
+            bash scripts/bootstrap/pack-bootstrap.sh \
+              --termux-dir termux-packages \
+              --debs-dir "$debs_dir" \
+              --arch "$arch" \
+              --out-dir bootstrap-out \
+              --expected-bins "$EXPECTED"
+            rm -rf "$debs_dir"
+          done
+
+          (cd bootstrap-out && sha256sum bootstrap-*.zip > SHA256SUMS.txt)
+          ls -lh bootstrap-out
+          cat bootstrap-out/SHA256SUMS.txt
+
+      - name: Upload bootstrap workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openmi-bootstrap-archives
+          path: |
+            bootstrap-out/bootstrap-*.zip
+            bootstrap-out/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish to bootstrap-latest GitHub Release
+        if: ${{ github.event.inputs.publish_release != 'false' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: bootstrap-latest
+          name: "Openmi Custom Termux Bootstrap (app.openmi)"
+          body: |
+            Custom Termux Linux bootstrap compiled specifically for `app.openmi`.
+            - **termux-packages commit:** `${{ needs.preflight.outputs.termux_sha }}`
+            - **Extra packages:** `${{ needs.preflight.outputs.resolved_extras || 'none (base only)' }}`
+
+            Openmi-Android automatically downloads the matching architecture archive on first launch (or CI bundles it into APKs).
+          files: |
+            bootstrap-out/bootstrap-*.zip
+            bootstrap-out/SHA256SUMS.txt
+          make_latest: false

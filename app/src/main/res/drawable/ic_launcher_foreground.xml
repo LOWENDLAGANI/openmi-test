@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Openmi barred-ring emblem (centered inside 66dp adaptive safe zone) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M56.91,28.19 A25.09,25.81 0 1,1 56.91,79.81 A25.09,25.81 0 1,1 56.91,28.19 Z M56.91,36.30 A15.51,17.70 0 1,0 56.91,71.70 A15.51,17.70 0 1,0 56.91,36.30 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M26.0,44.84 L77.0,44.84 L77.0,54.0 L26.0,54.0 Z" />
+</vector>

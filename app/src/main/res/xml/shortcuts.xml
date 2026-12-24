@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="new_chat"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_new_chat"
+        android:shortcutLongLabel="@string/shortcut_new_chat_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="@string/app_package_id"
+            android:targetClass="com.minetallest.openmi.OpenmiActivity"
+            android:data="openmi://shortcut/new_chat" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="terminal"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_terminal"
+        android:shortcutLongLabel="@string/shortcut_terminal_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="@string/app_package_id"
+            android:targetClass="com.minetallest.openmi.OpenmiActivity"
+            android:data="openmi://shortcut/terminal" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="files"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_files"
+        android:shortcutLongLabel="@string/shortcut_files_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="@string/app_package_id"
+            android:targetClass="com.minetallest.openmi.OpenmiActivity"
+            android:data="openmi://shortcut/files" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="updates"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_updates"
+        android:shortcutLongLabel="@string/shortcut_updates_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="@string/app_package_id"
+            android:targetClass="com.minetallest.openmi.OpenmiActivity"
+            android:data="openmi://shortcut/updates" />
+    </shortcut>
+</shortcuts>

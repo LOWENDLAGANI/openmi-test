@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Openmi</string>
+    <string name="app_tagline">AI Coding &amp; Termux Assistant</string>
+    <string name="ask_openmi">Ask Openmi</string>
+    <string name="shortcut_new_chat">New Chat</string>
+    <string name="shortcut_new_chat_long">Start a new AI chat</string>
+    <string name="shortcut_terminal">Terminal</string>
+    <string name="shortcut_terminal_long">Open Linux terminal</string>
+    <string name="shortcut_files">Files</string>
+    <string name="shortcut_files_long">Browse workspace files</string>
+    <string name="shortcut_updates">Updates</string>
+    <string name="shortcut_updates_long">Check for Openmi updates</string>
+</resources>
