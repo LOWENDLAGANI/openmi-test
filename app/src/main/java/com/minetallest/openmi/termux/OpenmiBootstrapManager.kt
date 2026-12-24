@@ -585,7 +585,10 @@ class OpenmiBootstrapManager(
         const val SECOND_STAGE_LOCK_REL = "etc/termux/bootstrap/termux-bootstrap-second-stage.sh.lock"
 
         const val TERMUX_DEV_PACK_COMMAND: String =
-            "pkg update -y && pkg install -y git curl jq python nodejs ripgrep zip unzip openssh nano"
+            "export DEBIAN_FRONTEND=noninteractive && (dpkg --configure -a || true) && " +
+                "pkg update -y && " +
+                "apt-get install -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" " +
+                "git curl jq python nodejs ripgrep zip unzip openssh nano"
 
         fun isElfHeader(header: ByteArray, length: Int = header.size): Boolean =
             length >= 4 &&
