@@ -9,6 +9,8 @@ import com.minetallest.openmi.agent.SubAgents
 import com.minetallest.openmi.agent.ToolExecutionOutput
 import com.minetallest.openmi.data.ChatMessage
 import com.minetallest.openmi.data.ChatStreamEvent
+import com.minetallest.openmi.data.ToolExecutionItem
+import com.minetallest.openmi.termux.OpenmiBootstrapManager
 import com.minetallest.openmi.termux.OpenmiShellEngine
 import com.minetallest.openmi.termux.TermuxPathPatcher
 import kotlinx.coroutines.runBlocking
@@ -292,5 +294,95 @@ class TermuxAndHarnessTest {
         val ca = OpenmiAgentRunner.canonicalizeJson(a)
         assertEquals(ca, OpenmiAgentRunner.canonicalizeJson(b))
         assertTrue(ca.contains("\"b\\\"2\":\"v1\""))
+    }
+
+    @Test
+    fun bootstrapExecutableDetectionCoversNonBinElfAndSecondStageScripts() {
+        val elfHeader = byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte())
+        val shebangHeader = "#!/b".toByteArray(Charsets.US_ASCII)
+        val textHeader = "deb ".toByteArray(Charsets.US_ASCII)
+
+        // Bug 1: non-bin ELF binaries under lib/, lib/apt/methods/*, lib/apt/apt-helper, lib/bash/*, libexec/*
+        assertTrue(OpenmiBootstrapManager.shouldBeExecutable("lib/apt/methods/https", elfHeader))
+        assertTrue(OpenmiBootstrapManager.shouldBeExecutable("lib/apt/methods/http", textHeader))
+        assertTrue(OpenmiBootstrapManager.shouldBeExecutable("lib/apt/apt-helper", textHeader))
+        assertTrue(OpenmiBootstrapManager.shouldBeExecutable("lib/bash/sleep", textHeader))
+        assertTrue(OpenmiBootstrapManager.shouldBeExecutable("libexec/coreutils/libstdbuf.so", elfHeader))
+        assertTrue(OpenmiBootstrapManager.shouldBeExecutable("lib/custom/arbitrary-helper", elfHeader))
+
+        // Bug 2: termux-bootstrap-second-stage.sh and arbitrary shebang scripts
+        assertTrue(OpenmiBootstrapManager.shouldBeExecutable(OpenmiBootstrapManager.SECOND_STAGE_SCRIPT_REL, shebangHeader))
+        assertTrue(OpenmiBootstrapManager.shouldBeExecutable("share/scripts/tool.sh", shebangHeader))
+
+        // Regular config/data files remain non-executable (0644)
+        assertFalse(OpenmiBootstrapManager.shouldBeExecutable("etc/apt/sources.list", textHeader))
+        assertFalse(OpenmiBootstrapManager.shouldBeExecutable("share/doc/README.txt", textHeader))
+    }
+
+    @Test
+    fun bootstrapGeneratesTermuxExecPreloadProfileAndDpkgRepackWrapper() {
+        val prefix = "/data/data/app.openmi/files/usr"
+        val profile = OpenmiBootstrapManager.buildTermuxExecProfileScript(prefix)
+        assertTrue(profile.contains("LD_PRELOAD"))
+        assertTrue(profile.contains("$prefix/lib/libtermux-exec-ld-preload.so"))
+        assertTrue(profile.contains("$prefix/lib/libtermux-exec.so"))
+
+        val wrapper = OpenmiBootstrapManager.buildDpkgWrapperScript(prefix, "app.openmi")
+        assertTrue(wrapper.startsWith("#!$prefix/bin/bash"))
+        assertTrue(wrapper.contains("OLD_PREFIX=\"/data/data/com.termux\""))
+        assertTrue(wrapper.contains("NEW_PREFIX=\"/data/data/app.openmi\""))
+        assertTrue(wrapper.contains("dpkg-deb"))
+        assertTrue(wrapper.contains("conv=notrunc"))
+        assertTrue(wrapper.contains("--openmi-ensure-wrapper"))
+    }
+
+    @Test
+    fun chatMessageInterleavesThinkingTextAndToolCallsChronologicallyWithNoLimit() {
+        var msg = ChatMessage(id = "m1", role = "assistant", isStreaming = true)
+        msg = msg.withThinkingDelta("First thought. ")
+            .withThinkingDelta("Checking workspace.")
+            .withTextDelta("Let me inspect the files.")
+            .withToolStarted(ToolExecutionItem(callId = "c1", toolName = "list_dir", summary = "List dir"))
+            .withToolStarted(ToolExecutionItem(callId = "c2", toolName = "read_file", summary = "Read file"))
+            .withTurnBoundary()
+            .withThinkingDelta("Found the bug in line 42.")
+            .withTextDelta("Fixing it now.")
+            .withToolStarted(ToolExecutionItem(callId = "c3", toolName = "edit_file", summary = "Edit file"))
+            .withTurnBoundary()
+            .withThinkingDelta("All done.")
+            .withTextDelta("Fixed!")
+
+        assertEquals(
+            listOf(
+                ChatMessage.SEGMENT_THINKING,
+                ChatMessage.SEGMENT_TEXT,
+                ChatMessage.SEGMENT_TOOL,
+                ChatMessage.SEGMENT_TOOL,
+                ChatMessage.SEGMENT_THINKING,
+                ChatMessage.SEGMENT_TEXT,
+                ChatMessage.SEGMENT_TOOL,
+                ChatMessage.SEGMENT_THINKING,
+                ChatMessage.SEGMENT_TEXT,
+            ),
+            msg.segments.map { it.kind },
+        )
+        assertEquals("First thought. Checking workspace.", msg.segments[0].text)
+        assertEquals("Let me inspect the files.", msg.segments[1].text)
+        assertEquals("c1", msg.segments[2].toolCallId)
+        assertEquals("c2", msg.segments[3].toolCallId)
+        assertEquals("Found the bug in line 42.", msg.segments[4].text)
+        assertEquals("Fixing it now.", msg.segments[5].text)
+        assertEquals("c3", msg.segments[6].toolCallId)
+        assertEquals("All done.", msg.segments[7].text)
+        assertEquals("Fixed!", msg.segments[8].text)
+        assertEquals(3, msg.tools.size)
+
+        // Verify no artificial cap on tool calls
+        var manyTools = ChatMessage(id = "m2", role = "assistant")
+        for (i in 1..150) {
+            manyTools = manyTools.withToolStarted(ToolExecutionItem(callId = "tc_$i", toolName = "run_command", summary = "Run $i"))
+        }
+        assertEquals(150, manyTools.tools.size)
+        assertEquals(150, manyTools.segments.count { it.kind == ChatMessage.SEGMENT_TOOL })
     }
 }

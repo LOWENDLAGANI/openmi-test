@@ -714,12 +714,12 @@ class OpenmiAgentController(
                 if (_statusText.value != "Thinking…") _statusText.value = if (swarmMode) "Swarm coordinating…" else "Thinking…"
                 liveViewController.onThinking(leadName, SwarmRole.COORDINATOR, leadColor, text)
                 if (swarmMode) swarmController.updateMember("coordinator", currentAction = "Coordinating…")
-                updateAssistantMessage(convId, assistantMsgId, persist = false) { m -> m.copy(thinking = m.thinking + text, queueNote = "") }
+                updateAssistantMessage(convId, assistantMsgId, persist = false) { m -> m.withThinkingDelta(text) }
             }
 
             override fun onText(text: String) {
                 if (_statusText.value != "Responding…") _statusText.value = "Responding…"
-                updateAssistantMessage(convId, assistantMsgId, persist = false) { m -> m.copy(content = m.content + text, queueNote = "") }
+                updateAssistantMessage(convId, assistantMsgId, persist = false) { m -> m.withTextDelta(text) }
             }
 
             override fun onFailover(message: String) {
@@ -775,7 +775,7 @@ class OpenmiAgentController(
                     isRunning = true,
                     timeoutSec = cmdTimeoutSec,
                 )
-                updateAssistantMessage(convId, assistantMsgId, persist = true) { m -> m.copy(tools = m.tools + item) }
+                updateAssistantMessage(convId, assistantMsgId, persist = true) { m -> m.withToolStarted(item) }
             }
 
             override fun onToolLive(callId: String, chunk: String) {
@@ -812,9 +812,7 @@ class OpenmiAgentController(
 
             override fun onTurnEnd() {
                 // Add spacing if assistant starts writing again on the next turn
-                updateAssistantMessage(convId, assistantMsgId, persist = false) { m ->
-                    if (m.content.isNotBlank() && !m.content.endsWith("\n\n")) m.copy(content = m.content + "\n\n") else m
-                }
+                updateAssistantMessage(convId, assistantMsgId, persist = false) { m -> m.withTurnBoundary() }
             }
 
             override fun onTurnUsage(done: ChatStreamEvent.Done) {

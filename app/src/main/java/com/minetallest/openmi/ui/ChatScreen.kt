@@ -2288,72 +2288,79 @@ private fun ChatMessageBubble(
                 }
             }
 
-            // Collapsible reasoning block (full width)
-            if (msg.thinking.isNotBlank()) {
-                var expanded by remember(msg.id) { mutableStateOf(false) }
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = cs.surfaceContainerLow,
-                    border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.35f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .animateContentSize(MaterialTheme.motionScheme.fastSpatialSpec()),
-                ) {
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .springClick(RoundedCornerShape(14.dp)) { expanded = !expanded }
-                            .padding(horizontal = 12.dp, vertical = 9.dp),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Sym.Psychology, null, tint = cs.primary, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                "Thinking",
-                                style = MaterialTheme.typography.labelMediumEmphasized,
-                                color = cs.onSurfaceVariant,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Icon(
-                                if (expanded) Sym.ExpandLess else Sym.ExpandMore,
-                                null,
-                                tint = cs.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp),
-                            )
+            // Chronological flow: thinking blocks, tool calls, and text interleaved in exact order
+            if (msg.segments.isNotEmpty()) {
+                val toolById = remember(msg.tools) { msg.tools.associateBy { it.callId } }
+                val renderedToolIds = remember(msg.segments) {
+                    msg.segments.mapNotNullTo(mutableSetOf()) {
+                        if (it.kind == ChatMessage.SEGMENT_TOOL) it.toolCallId else null
+                    }
+                }
+                msg.segments.forEachIndexed { idx, seg ->
+                    val segKey = "${msg.id}:${seg.id.ifBlank { idx.toString() }}"
+                    when (seg.kind) {
+                        ChatMessage.SEGMENT_THINKING -> {
+                            if (seg.text.isNotBlank()) {
+                                ThinkingCard(
+                                    segmentKey = segKey,
+                                    thinking = seg.text,
+                                    fontScale = fontScale,
+                                )
+                            }
                         }
-                        AnimatedVisibility(expanded) {
-                            SelectionContainer {
-                                Text(
-                                    msg.thinking.trim(),
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        lineHeight = (19f * fontScale).sp,
-                                    ),
-                                    color = cs.onSurfaceVariant,
-                                    modifier = Modifier.padding(top = 8.dp),
+                        ChatMessage.SEGMENT_TOOL -> {
+                            toolById[seg.toolCallId]?.let { tool ->
+                                ToolRunCard(tool)
+                            }
+                        }
+                        ChatMessage.SEGMENT_TEXT -> {
+                            if (seg.text.isNotBlank()) {
+                                RichMarkdownContent(
+                                    content = seg.text.trim(),
+                                    onRunInTerminal = onRunInTerminal,
+                                    modifier = Modifier.padding(horizontal = 2.dp),
                                 )
                             }
                         }
                     }
                 }
-            }
-
-            // Compact, collapsed-by-default Tool & Command rows (full width)
-            msg.tools.forEach { tool ->
-                ToolRunCard(tool)
-            }
-
-            // Full-width editorial Markdown response or WaitingIndicator
-            if (msg.content.isNotBlank() || (msg.isStreaming && msg.tools.isEmpty())) {
-                if (msg.content.isBlank()) {
+                // Defensive fallback for any tool not referenced in segments
+                msg.tools.forEach { tool ->
+                    if (tool.callId !in renderedToolIds) {
+                        ToolRunCard(tool)
+                    }
+                }
+                if (msg.isStreaming && msg.tools.none { it.isRunning } && msg.segments.lastOrNull()?.kind == ChatMessage.SEGMENT_TOOL) {
                     Box(Modifier.padding(vertical = 4.dp)) {
                         WaitingIndicator()
                     }
-                } else {
-                    RichMarkdownContent(
-                        content = msg.content,
-                        onRunInTerminal = onRunInTerminal,
-                        modifier = Modifier.padding(horizontal = 2.dp),
+                }
+            } else {
+                // Legacy fallback for messages saved before inline segments existed
+                if (msg.thinking.isNotBlank()) {
+                    ThinkingCard(
+                        segmentKey = msg.id,
+                        thinking = msg.thinking,
+                        fontScale = fontScale,
                     )
+                }
+
+                msg.tools.forEach { tool ->
+                    ToolRunCard(tool)
+                }
+
+                if (msg.content.isNotBlank() || (msg.isStreaming && msg.tools.isEmpty())) {
+                    if (msg.content.isBlank()) {
+                        Box(Modifier.padding(vertical = 4.dp)) {
+                            WaitingIndicator()
+                        }
+                    } else {
+                        RichMarkdownContent(
+                            content = msg.content,
+                            onRunInTerminal = onRunInTerminal,
+                            modifier = Modifier.padding(horizontal = 2.dp),
+                        )
+                    }
                 }
             }
 
@@ -2422,6 +2429,61 @@ private fun ChatMessageBubble(
                             Text("Report")
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/** Collapsible inline reasoning block tied to a specific point in the chat flow. */
+@Composable
+private fun ThinkingCard(
+    segmentKey: String,
+    thinking: String,
+    fontScale: Float,
+) {
+    val cs = MaterialTheme.colorScheme
+    var expanded by remember(segmentKey) { mutableStateOf(false) }
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = cs.surfaceContainerLow,
+        border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.35f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(MaterialTheme.motionScheme.fastSpatialSpec()),
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .springClick(RoundedCornerShape(14.dp)) { expanded = !expanded }
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Sym.Psychology, null, tint = cs.primary, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "Thinking",
+                    style = MaterialTheme.typography.labelMediumEmphasized,
+                    color = cs.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    if (expanded) Sym.ExpandLess else Sym.ExpandMore,
+                    null,
+                    tint = cs.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            AnimatedVisibility(expanded) {
+                SelectionContainer {
+                    Text(
+                        thinking.trim(),
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            lineHeight = (19f * fontScale).sp,
+                        ),
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
                 }
             }
         }

@@ -132,8 +132,11 @@ fun OpenmiRoot(
 
                             val fx = MaterialTheme.motionScheme.defaultEffectsSpec<Float>()
                             val fast = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
-                            val needsLinuxSetup = session.isSignedIn &&
-                                ((!s.linuxSetupCompleted && !vm.paths.isBootstrapInstalled) || vm.showLinuxSetup)
+                            val bootstrapState by vm.bootstrapState.collectAsState()
+                            val linuxReady = remember(bootstrapState, s.linuxSetupCompleted) {
+                                vm.paths.isFullLinuxSetupReady
+                            }
+                            val needsLinuxSetup = session.isSignedIn && (!linuxReady || vm.showLinuxSetup)
                             val rootStage = when {
                                 !session.isSignedIn -> 0
                                 needsLinuxSetup -> 1
@@ -148,7 +151,7 @@ fun OpenmiRoot(
                                     0 -> AuthScreen(vm = vm, onLaunchCustomTab = android.openUrl)
                                     1 -> LinuxSetupScreen(
                                         vm = vm,
-                                        canDismiss = s.linuxSetupCompleted || vm.paths.isBootstrapInstalled,
+                                        canDismiss = linuxReady,
                                     )
                                     else -> MainShell(vm = vm, android = android)
                                 }

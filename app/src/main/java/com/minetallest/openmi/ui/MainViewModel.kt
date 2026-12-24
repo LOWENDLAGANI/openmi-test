@@ -591,25 +591,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = bootstrap.installBootstrap(
                 customUrl = customUrl,
-                installDevPack = installDevPack,
+                installDevPack = true,
                 shellEngine = shellEngine,
             )
             res.onSuccess {
                 store.updateSettings {
                     it.copy(
-                        linuxSetupCompleted = true,
+                        linuxSetupCompleted = paths.isFullLinuxSetupReady,
                         installedLinuxDistro = "termux",
                     )
                 }
-                showLinuxSetup = false
-                val warningState = bootstrap.state.value as? BootstrapState.ReadyWithWarning
-                if (warningState != null) {
-                    haptic(H.WARNING)
-                    showToast(warningState.message)
-                } else {
-                    haptic(H.SUCCESS)
-                    showToast("Native Termux Linux is ready")
-                }
+                showLinuxSetup = !paths.isFullLinuxSetupReady
+                haptic(H.SUCCESS)
+                showToast("Native Termux Linux & AI Dev Pack are ready")
                 _terminalService.value?.let { svc ->
                     svc.closeAllSessions()
                     svc.createSession(cwd = activeWorkspaceDir(ensureExists = true).absolutePath)
@@ -625,27 +619,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         bootstrap.dismissWarning()
     }
 
-    fun skipLinuxSetup() {
-        store.updateSettings { it.copy(linuxSetupCompleted = true) }
-        showLinuxSetup = false
-        bootstrap.useFallbackShell()
-        _terminalService.value?.ensureDefaultSession()
-    }
-
     fun openLinuxSetup() {
         showLinuxSetup = true
-    }
-
-    fun useFallbackShell() {
-        bootstrap.useFallbackShell()
-        _terminalService.value?.ensureDefaultSession()
     }
 
     fun resetBootstrap() {
         viewModelScope.launch {
             bootstrap.resetBootstrap()
-            store.updateSettings { it.copy(installedLinuxDistro = "") }
-            showToast("Linux environment removed. Reinstall anytime.")
+            store.updateSettings {
+                it.copy(
+                    linuxSetupCompleted = false,
+                    installedLinuxDistro = "",
+                )
+            }
+            showLinuxSetup = true
+            showToast("Linux environment removed. Reinstall required to continue.")
         }
     }
 

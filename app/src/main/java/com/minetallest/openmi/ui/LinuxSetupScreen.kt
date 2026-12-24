@@ -26,13 +26,13 @@ fun LinuxSetupScreen(
 ) {
     val cs = MaterialTheme.colorScheme
     val state by vm.bootstrapState.collectAsState()
-    var installDevPack by remember { mutableStateOf(true) }
     var showCustomUrl by remember { mutableStateOf(false) }
     var customUrl by remember { mutableStateOf("") }
 
     val isBusy = state is BootstrapState.Downloading ||
         state is BootstrapState.Extracting ||
         state is BootstrapState.Configuring
+    val baseAlreadyInstalled = vm.paths.isNativeTermuxInstalled && !vm.paths.isAiDevPackInstalled
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -110,7 +110,7 @@ fun LinuxSetupScreen(
                 }
             }
 
-            // AI Dev Pack Toggle
+            // Required AI Dev Pack Card (always installed)
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = cs.surfaceContainer,
@@ -124,7 +124,7 @@ fun LinuxSetupScreen(
                     Icon(Sym.Build, null, tint = cs.primary, modifier = Modifier.size(20.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
-                            "Auto-install AI Dev Pack",
+                            "AI Dev Pack (Required)",
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         )
                         Text(
@@ -133,11 +133,17 @@ fun LinuxSetupScreen(
                             color = cs.onSurfaceVariant,
                         )
                     }
-                    Switch(
-                        checked = installDevPack,
-                        onCheckedChange = { if (!isBusy) installDevPack = it },
-                        enabled = !isBusy,
-                    )
+                    Surface(
+                        shape = Pill,
+                        color = cs.primaryContainer,
+                    ) {
+                        Text(
+                            "Required",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = cs.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
                 }
             }
 
@@ -213,13 +219,13 @@ fun LinuxSetupScreen(
 
             Spacer(Modifier.height(4.dp))
 
-            // Primary CTA + Skip
+            // Primary CTA (Termux + AI Dev Pack are required)
             Button(
                 onClick = {
                     vm.haptic(H.MEDIUM)
                     vm.installBootstrap(
                         customUrl = customUrl.takeIf { showCustomUrl && it.isNotBlank() },
-                        installDevPack = installDevPack,
+                        installDevPack = true,
                     )
                 },
                 enabled = !isBusy,
@@ -229,21 +235,13 @@ fun LinuxSetupScreen(
                 Icon(Sym.Download, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    if (isBusy) "Setting up Termux…" else "Download & Set Up Termux (${vm.paths.termuxArch})",
+                    when {
+                        isBusy -> "Setting up Termux & AI Dev Pack…"
+                        baseAlreadyInstalled -> "Install Required AI Dev Pack"
+                        else -> "Download & Set Up Termux + AI Dev Pack (${vm.paths.termuxArch})"
+                    },
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                 )
-            }
-
-            OutlinedButton(
-                onClick = {
-                    vm.haptic(H.LIGHT)
-                    vm.skipLinuxSetup()
-                },
-                enabled = !isBusy,
-                shapes = ButtonDefaults.shapes(),
-                modifier = Modifier.fillMaxWidth().height(46.dp),
-            ) {
-                Text("Skip for now (use Android sh)")
             }
 
             Spacer(Modifier.height(12.dp))

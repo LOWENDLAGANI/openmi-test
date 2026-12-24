@@ -149,7 +149,6 @@ fun TerminalScreen(
                     state = st,
                     arch = vm.paths.termuxArch,
                     onInstall = { vm.haptic(H.MEDIUM); vm.openLinuxSetup() },
-                    onUseFallback = { vm.haptic(H.LIGHT); vm.useFallbackShell() },
                 )
             }
             is BootstrapState.ReadyWithWarning -> {
@@ -287,7 +286,6 @@ private fun BootstrapInstallerCard(
     state: BootstrapState,
     arch: String,
     onInstall: () -> Unit,
-    onUseFallback: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     Surface(
@@ -342,15 +340,10 @@ private fun BootstrapInstallerCard(
                     LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
                 else -> {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = onInstall, shapes = ButtonDefaults.shapes(), modifier = Modifier.weight(1f)) {
-                            Icon(if (state is BootstrapState.Error) Sym.Refresh else Sym.Download, null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (state is BootstrapState.Error) "Retry Download" else "Set Up Linux")
-                        }
-                        FilledTonalButton(onClick = onUseFallback, shapes = ButtonDefaults.shapes()) {
-                            Text("System sh")
-                        }
+                    Button(onClick = onInstall, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth()) {
+                        Icon(if (state is BootstrapState.Error) Sym.Refresh else Sym.Download, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (state is BootstrapState.Error) "Retry Setup" else "Set Up Termux & AI Dev Pack")
                     }
                 }
             }

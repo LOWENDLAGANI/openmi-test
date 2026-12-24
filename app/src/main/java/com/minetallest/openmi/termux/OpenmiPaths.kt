@@ -40,6 +40,17 @@ class OpenmiPaths(context: Context) {
     val bashFile: File = File(binDir, "bash")
     val shFile: File = File(binDir, "sh")
     val loginFile: File = File(binDir, "login")
+    val devPackMarkerFile: File = File(prefixDir, ".openmi_dev_pack_installed")
+
+    /**
+     * Resolves Termux's `libtermux-exec` preload library so upstream shebangs like
+     * `#!/usr/bin/env bash` and `#!/bin/sh` are transparently redirected to `$PREFIX/bin`.
+     */
+    val termuxExecPreloadLib: File?
+        get() = listOf(
+            File(libDir, "libtermux-exec-ld-preload.so"),
+            File(libDir, "libtermux-exec.so"),
+        ).firstOrNull { it.exists() }
 
     fun ensureBaseDirs() {
         homeDir.mkdirs()
@@ -63,6 +74,20 @@ class OpenmiPaths(context: Context) {
     /** True when the primary native Termux prefix is extracted and in-place patched. */
     val isNativeTermuxInstalled: Boolean
         get() = isTermuxPrefixPresent && TermuxPathPatcher.isPatched(prefixDir, termuxPrefixAppId)
+
+    /** True when the required AI Dev Pack (git, curl, jq, python, node, ripgrep) is installed. */
+    val isAiDevPackInstalled: Boolean
+        get() = isNativeTermuxInstalled && (
+            devPackMarkerFile.isFile ||
+                REQUIRED_DEV_PACK_BINS.all { bin ->
+                    val f = File(binDir, bin)
+                    f.exists() && f.canExecute()
+                }
+            )
+
+    /** True when both native Termux and the required AI Dev Pack are installed and ready. */
+    val isFullLinuxSetupReady: Boolean
+        get() = isNativeTermuxInstalled && isAiDevPackInstalled
 
     val isBootstrapInstalled: Boolean
         get() = isNativeTermuxInstalled
@@ -133,6 +158,7 @@ class OpenmiPaths(context: Context) {
         env["SHELL"] = nativeTermuxShellPath
         env["PATH"] = binDir.absolutePath
         env["LD_LIBRARY_PATH"] = libDir.absolutePath
+        termuxExecPreloadLib?.let { env["LD_PRELOAD"] = it.absolutePath }
         env["TERMUX_VERSION"] = "openmi-1.0.0"
         env["TERMUX_APP_PACKAGE"] = appPackage
         env["OPENMI_ANDROID"] = "1"
@@ -169,4 +195,8 @@ class OpenmiPaths(context: Context) {
 
     fun buildEnvironmentArray(): Array<String> =
         buildEnvironmentMap().entries.map { "${it.key}=${it.value}" }.toTypedArray()
+
+    companion object {
+        val REQUIRED_DEV_PACK_BINS: List<String> = listOf("git", "curl", "jq", "rg", "node", "python")
+    }
 }

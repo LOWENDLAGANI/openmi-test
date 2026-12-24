@@ -54,12 +54,15 @@ class OpenmiBootstrapManager(
 
     fun checkStatus(): BootstrapState {
         paths.ensureBaseDirs()
-        if (paths.isTermuxPrefixPresent && !TermuxPathPatcher.isPatched(paths.prefixDir, paths.termuxPrefixAppId)) {
-            runCatching {
-                TermuxPathPatcher.patchPrefix(paths.prefixDir, paths.termuxPrefixAppId)
+        if (paths.isTermuxPrefixPresent) {
+            if (!TermuxPathPatcher.isPatched(paths.prefixDir, paths.termuxPrefixAppId)) {
+                runCatching {
+                    TermuxPathPatcher.patchPrefix(paths.prefixDir, paths.termuxPrefixAppId)
+                }
             }
+            runCatching { repairRuntimeConfiguration(paths.prefixDir) }
         }
-        val next = if (paths.isBootstrapInstalled) BootstrapState.Ready else BootstrapState.NotInstalled
+        val next = if (paths.isFullLinuxSetupReady) BootstrapState.Ready else BootstrapState.NotInstalled
         _state.value = next
         return next
     }
@@ -80,7 +83,7 @@ class OpenmiBootstrapManager(
     /**
      * Downloads the architecture-matching Termux bootstrap zip from the configured GitHub release
      * (or [customUrl]), verifies its SHA-256 checksum when available, extracts and patches it into
-     * `files/usr`, and optionally installs the AI Dev Pack via `pkg`.
+     * `files/usr`, runs second-stage bootstrap, and installs the required AI Dev Pack via `pkg`.
      */
     suspend fun installBootstrap(
         customUrl: String? = null,
@@ -92,34 +95,43 @@ class OpenmiBootstrapManager(
             val arch = paths.termuxArch
             val trimmedCustom = customUrl?.trim()?.takeIf { it.isNotBlank() }
 
-            _state.value = BootstrapState.Downloading(0f, "Resolving Termux bootstrap ($arch)…")
-            val resolved = if (trimmedCustom != null) {
-                ResolvedBootstrapArchive(
-                    url = validateBootstrapUrl(trimmedCustom),
-                    expectedSha256 = null,
-                )
-            } else {
-                resolveDefaultBootstrapArchive(arch)
-            }
-
-            val label = "Termux bootstrap ($arch)"
-            _state.value = BootstrapState.Downloading(0.02f, "Downloading $label…")
-            val tmpZip = File(context.cacheDir, "openmi-termux-bootstrap-$arch.zip")
-            try {
-                downloadToFile(resolved.url, tmpZip, label)
-                if (resolved.expectedSha256 != null) {
-                    _state.value = BootstrapState.Downloading(1f, "Verifying SHA-256 checksum…")
-                    verifySha256(tmpZip, resolved.expectedSha256, label)
+            val needsBaseInstall = trimmedCustom != null || !paths.isNativeTermuxInstalled
+            if (needsBaseInstall) {
+                _state.value = BootstrapState.Downloading(0f, "Resolving Termux bootstrap ($arch)…")
+                val resolved = if (trimmedCustom != null) {
+                    ResolvedBootstrapArchive(
+                        url = validateBootstrapUrl(trimmedCustom),
+                        expectedSha256 = null,
+                    )
+                } else {
+                    resolveDefaultBootstrapArchive(arch)
                 }
-                extractAndPatchTermuxZip(tmpZip)
-            } finally {
-                tmpZip.delete()
+
+                val label = "Termux bootstrap ($arch)"
+                _state.value = BootstrapState.Downloading(0.02f, "Downloading $label…")
+                val tmpZip = File(context.cacheDir, "openmi-termux-bootstrap-$arch.zip")
+                try {
+                    downloadToFile(resolved.url, tmpZip, label)
+                    if (resolved.expectedSha256 != null) {
+                        _state.value = BootstrapState.Downloading(1f, "Verifying SHA-256 checksum…")
+                        verifySha256(tmpZip, resolved.expectedSha256, label)
+                    }
+                    extractAndPatchTermuxZip(tmpZip)
+                } finally {
+                    tmpZip.delete()
+                }
+            } else {
+                _state.value = BootstrapState.Configuring("Verifying Termux runtime configuration…")
+                repairRuntimeConfiguration(paths.prefixDir, forcePermissions = true)
             }
 
-            var devPackWarning: String? = null
-            if (installDevPack && shellEngine != null) {
-                _state.value = BootstrapState.Configuring("Installing AI dev tools (git, curl, jq, python, node, ripgrep)…")
-                val res = shellEngine.runCommand(
+            _state.value = BootstrapState.Configuring("Running Termux second-stage setup…")
+            runBootstrapSecondStageIfNeeded()
+
+            if (installDevPack) {
+                val engine = shellEngine ?: OpenmiShellEngine(paths)
+                _state.value = BootstrapState.Configuring("Installing required AI Dev Pack (git, curl, jq, python, node, ripgrep)…")
+                val res = engine.runCommand(
                     command = TERMUX_DEV_PACK_COMMAND,
                     cwd = paths.projectsDir,
                     timeoutMs = 300_000L,
@@ -131,15 +143,14 @@ class OpenmiBootstrapManager(
                     },
                 )
                 if (res.exitCode != 0) {
-                    devPackWarning = "Termux base ready, but AI dev pack partially failed (exit ${res.exitCode})."
+                    val tail = res.output.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList().takeLast(3).joinToString(" | ")
+                    val detail = if (tail.isNotBlank()) ": $tail" else ""
+                    throw IllegalStateException("AI Dev Pack installation failed (exit ${res.exitCode})$detail")
                 }
+                writeDevPackMarker()
             }
 
-            _state.value = if (devPackWarning != null) {
-                BootstrapState.ReadyWithWarning(devPackWarning)
-            } else {
-                BootstrapState.Ready
-            }
+            _state.value = BootstrapState.Ready
         }.onFailure { err ->
             _state.value = BootstrapState.Error(err.message ?: "Failed to install Termux bootstrap")
         }
@@ -157,7 +168,8 @@ class OpenmiBootstrapManager(
                 throw IllegalArgumentException("Termux bootstrap zip not found: ${bootstrapZip.absolutePath}")
             }
             extractAndPatchTermuxZip(bootstrapZip)
-            _state.value = BootstrapState.Ready
+            runBootstrapSecondStageIfNeeded()
+            _state.value = if (paths.isFullLinuxSetupReady) BootstrapState.Ready else BootstrapState.NotInstalled
         }.onFailure { err ->
             _state.value = BootstrapState.Error(err.message ?: "Failed to install Termux bootstrap")
         }
@@ -168,7 +180,9 @@ class OpenmiBootstrapManager(
             if (!paths.isNativeTermuxInstalled) {
                 throw IllegalStateException("Install Termux first before installing AI dev tools.")
             }
-            _state.value = BootstrapState.Configuring("Installing AI dev tools via pkg…")
+            repairRuntimeConfiguration(paths.prefixDir)
+            runBootstrapSecondStageIfNeeded()
+            _state.value = BootstrapState.Configuring("Installing required AI Dev Pack via pkg…")
             val res = shellEngine.runCommand(
                 command = TERMUX_DEV_PACK_COMMAND,
                 cwd = paths.projectsDir,
@@ -183,14 +197,11 @@ class OpenmiBootstrapManager(
             if (res.exitCode != 0) {
                 throw IllegalStateException("Package install exited with code ${res.exitCode}")
             }
+            writeDevPackMarker()
             _state.value = BootstrapState.Ready
         }.onFailure { err ->
             val msg = err.message ?: "Failed to install AI dev tools"
-            _state.value = if (paths.isNativeTermuxInstalled) {
-                BootstrapState.ReadyWithWarning(msg)
-            } else {
-                BootstrapState.Error(msg)
-            }
+            _state.value = BootstrapState.Error(msg)
         }
     }
 
@@ -335,10 +346,17 @@ class OpenmiBootstrapManager(
                         } else {
                             outFile.parentFile?.mkdirs()
                             if (outFile.exists()) outFile.delete()
+                            val header = ByteArray(4)
+                            var headerLen = 0
                             FileOutputStream(outFile).use { fos ->
                                 while (true) {
                                     val n = zis.read(buffer)
                                     if (n <= 0) break
+                                    if (headerLen < header.size) {
+                                        val take = minOf(header.size - headerLen, n)
+                                        System.arraycopy(buffer, 0, header, headerLen, take)
+                                        headerLen += take
+                                    }
                                     extractedBytes += n
                                     if (extractedBytes > MAX_BOOTSTRAP_EXTRACTED_BYTES) {
                                         throw SecurityException(
@@ -348,10 +366,7 @@ class OpenmiBootstrapManager(
                                     fos.write(buffer, 0, n)
                                 }
                             }
-                            val isExec = rawName.startsWith("bin/") ||
-                                rawName.startsWith("libexec/") ||
-                                rawName.endsWith(".so") ||
-                                rawName.contains(".so.")
+                            val isExec = shouldBeExecutable(rawName, header, headerLen)
                             applyMode(outFile, if (isExec) 0b111_101_101 else 0b110_100_100, isDir = false)
                         }
                     }
@@ -385,9 +400,169 @@ class OpenmiBootstrapManager(
         )
 
         File(staging, "tmp").mkdirs()
+        installTermuxExecProfileScript(staging, paths.prefixDir.absolutePath)
+        installDpkgRepackWrapper(staging, paths.prefixDir.absolutePath, paths.termuxPrefixAppId)
+        runCatching { File(staging, EXEC_PERMS_MARKER).writeText("v1\n") }
+
         if (paths.prefixDir.exists()) paths.prefixDir.deleteRecursively()
         if (!staging.renameTo(paths.prefixDir)) {
             throw IllegalStateException("Failed to move staged Termux prefix into ${paths.prefixDir}")
+        }
+    }
+
+    /**
+     * Repairs executable bits, `LD_PRELOAD` profile hook, and the `dpkg` `.deb` repacking wrapper
+     * on an already-extracted prefix so existing installations self-heal without re-downloading.
+     */
+    private fun repairRuntimeConfiguration(prefixDir: File, forcePermissions: Boolean = false) {
+        if (!prefixDir.isDirectory) return
+        val permsMarker = File(prefixDir, EXEC_PERMS_MARKER)
+        if (forcePermissions || !permsMarker.isFile) {
+            repairPrefixPermissions(prefixDir)
+            runCatching { permsMarker.writeText("v1\n") }
+        }
+        installTermuxExecProfileScript(prefixDir, prefixDir.absolutePath)
+        installDpkgRepackWrapper(prefixDir, prefixDir.absolutePath, paths.termuxPrefixAppId)
+    }
+
+    /**
+     * Walks [prefixDir] (skipping symlinks) and ensures every ELF binary and `#!` script
+     * (including `lib/apt/methods/`, `lib/apt/apt-helper`, `lib/bash/`, `libexec/`, and
+     * `etc/termux/bootstrap/termux-bootstrap-second-stage.sh`) has `0755` execute permissions.
+     */
+    private fun repairPrefixPermissions(prefixDir: File) {
+        val rootPath = prefixDir.absolutePath.trimEnd('/')
+        val header = ByteArray(4)
+        val stack = ArrayDeque<File>()
+        stack.addLast(prefixDir)
+        while (stack.isNotEmpty()) {
+            val dir = stack.removeLast()
+            val children = dir.listFiles() ?: continue
+            for (child in children) {
+                if (isSymlink(child)) continue
+                if (child.isDirectory) {
+                    stack.addLast(child)
+                    continue
+                }
+                if (!child.isFile) continue
+                val rel = child.absolutePath.removePrefix(rootPath).trimStart('/')
+                val readLen = runCatching {
+                    child.inputStream().use { it.read(header) }.coerceAtLeast(0)
+                }.getOrDefault(0)
+                if (shouldBeExecutable(rel, header, readLen) && !child.canExecute()) {
+                    applyMode(child, 0b111_101_101, isDir = false)
+                }
+            }
+        }
+    }
+
+    /**
+     * Runs Termux's `termux-bootstrap-second-stage.sh` once if present and not yet locked,
+     * completing `dpkg --configure -a` and maintainer scripts with the full native environment.
+     */
+    private fun runBootstrapSecondStageIfNeeded() {
+        val script = File(paths.prefixDir, SECOND_STAGE_SCRIPT_REL)
+        val lockFile = File(paths.prefixDir, SECOND_STAGE_LOCK_REL)
+        if (!script.isFile || lockFile.exists()) return
+        applyMode(script, 0b111_101_101, isDir = false)
+        runCatching {
+            val pb = ProcessBuilder(script.absolutePath).apply {
+                directory(paths.homeDir.apply { mkdirs() })
+                redirectErrorStream(true)
+                val env = environment()
+                env.clear()
+                env.putAll(paths.buildNativeTermuxEnvMap())
+            }
+            val proc = pb.start()
+            runCatching { proc.outputStream.close() }
+            val drainThread = Thread {
+                runCatching {
+                    proc.inputStream.bufferedReader().use { r ->
+                        val buf = CharArray(1024)
+                        while (r.read(buf) != -1) {
+                            // drain output so pipe never blocks
+                        }
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+            val finished = proc.waitFor(120, TimeUnit.SECONDS)
+            if (!finished) {
+                runCatching { proc.destroyForcibly() }
+            }
+            drainThread.join(1000)
+        }
+    }
+
+    /**
+     * Installs `$PREFIX/etc/profile.d/00-openmi-termux-exec.sh` so even `bash -lc` and login
+     * shells always export `LD_PRELOAD` pointing to `libtermux-exec*.so`.
+     */
+    private fun installTermuxExecProfileScript(prefixDir: File, runtimePrefixPath: String) {
+        val profileD = File(prefixDir, "etc/profile.d").apply { mkdirs() }
+        val scriptFile = File(profileD, "00-openmi-termux-exec.sh")
+        val content = buildTermuxExecProfileScript(runtimePrefixPath)
+        runCatching {
+            scriptFile.writeText(content)
+            applyMode(scriptFile, 0b110_100_100, isDir = false)
+        }
+    }
+
+    /**
+     * Wraps `$PREFIX/bin/dpkg` (moving the real ELF binary to `dpkg.real`) with a repacking
+     * wrapper that rewrites downloaded upstream `.deb` packages from `/data/data/com.termux`
+     * to `/data/data/<targetAppId>` before `dpkg.real` unpacks them. Also installs an
+     * `apt.conf.d` `DPkg::Post-Invoke` hook so `dpkg` self-upgrades preserve the wrapper.
+     */
+    private fun installDpkgRepackWrapper(
+        prefixDir: File,
+        runtimePrefixPath: String,
+        targetAppId: String,
+    ) {
+        if (targetAppId == TermuxPathPatcher.TERMUX_PACKAGE) return
+        val binDir = File(prefixDir, "bin")
+        val dpkgBin = File(binDir, "dpkg")
+        val dpkgReal = File(binDir, "dpkg.real")
+        val libexecDir = File(prefixDir, "libexec").apply { mkdirs() }
+        val wrapperSrc = File(libexecDir, "openmi-dpkg-wrapper.sh")
+
+        val scriptContent = buildDpkgWrapperScript(runtimePrefixPath, targetAppId)
+        runCatching {
+            wrapperSrc.writeText(scriptContent)
+            applyMode(wrapperSrc, 0b111_101_101, isDir = false)
+        }
+
+        if (dpkgBin.isFile && isFileElf(dpkgBin)) {
+            if (dpkgReal.exists()) dpkgReal.delete()
+            if (dpkgBin.renameTo(dpkgReal)) {
+                applyMode(dpkgReal, 0b111_101_101, isDir = false)
+            }
+        }
+        if (dpkgReal.isFile) {
+            runCatching {
+                dpkgBin.writeText(scriptContent)
+                applyMode(dpkgBin, 0b111_101_101, isDir = false)
+            }
+        }
+
+        val aptConfD = File(prefixDir, "etc/apt/apt.conf.d").apply { mkdirs() }
+        val aptHook = File(aptConfD, "99-openmi-dpkg-wrapper.conf")
+        runCatching {
+            aptHook.writeText(
+                "DPkg::Post-Invoke { \"$runtimePrefixPath/libexec/openmi-dpkg-wrapper.sh --openmi-ensure-wrapper || true\"; };\n",
+            )
+            applyMode(aptHook, 0b110_100_100, isDir = false)
+        }
+    }
+
+    private fun isFileElf(file: File): Boolean {
+        val header = ByteArray(4)
+        val n = runCatching { file.inputStream().use { it.read(header) } }.getOrDefault(0)
+        return isElfHeader(header, n)
+    }
+
+    private fun writeDevPackMarker() {
+        runCatching {
+            paths.devPackMarkerFile.writeText("v1:${System.currentTimeMillis()}\n")
         }
     }
 
@@ -405,9 +580,199 @@ class OpenmiBootstrapManager(
         const val MAX_BOOTSTRAP_DOWNLOAD_BYTES: Long = 250L * 1024L * 1024L
         const val MAX_BOOTSTRAP_EXTRACTED_BYTES: Long = 1024L * 1024L * 1024L
         const val MAX_ARCHIVE_ENTRIES: Int = 100_000
+        private const val EXEC_PERMS_MARKER = ".openmi_exec_perms_v1"
+        const val SECOND_STAGE_SCRIPT_REL = "etc/termux/bootstrap/termux-bootstrap-second-stage.sh"
+        const val SECOND_STAGE_LOCK_REL = "etc/termux/bootstrap/termux-bootstrap-second-stage.sh.lock"
 
         const val TERMUX_DEV_PACK_COMMAND: String =
             "pkg update -y && pkg install -y git curl jq python nodejs ripgrep zip unzip openssh nano"
+
+        fun isElfHeader(header: ByteArray, length: Int = header.size): Boolean =
+            length >= 4 &&
+                header[0] == 0x7F.toByte() &&
+                header[1] == 'E'.code.toByte() &&
+                header[2] == 'L'.code.toByte() &&
+                header[3] == 'F'.code.toByte()
+
+        fun isShebangHeader(header: ByteArray, length: Int = header.size): Boolean =
+            length >= 2 &&
+                header[0] == '#'.code.toByte() &&
+                header[1] == '!'.code.toByte()
+
+        /**
+         * Determines whether a file extracted from a Termux bootstrap zip should receive
+         * `0755` execute permissions. Covers both path-based executables (`bin/`, `libexec/`,
+         * `lib/apt/methods/`, `lib/apt/apt-helper`, `lib/bash/`, `etc/termux/bootstrap/`, `.so`)
+         * AND any ELF binary (`\x7FELF`) or `#!` script anywhere in the prefix.
+         */
+        fun shouldBeExecutable(
+            relativePath: String,
+            header: ByteArray = ByteArray(0),
+            headerLen: Int = header.size,
+        ): Boolean {
+            val clean = relativePath.trimStart('/').removePrefix("./")
+            if (clean.startsWith("bin/") ||
+                clean.startsWith("libexec/") ||
+                clean.startsWith("lib/apt/methods/") ||
+                clean == "lib/apt/apt-helper" ||
+                clean.startsWith("lib/bash/") ||
+                clean.startsWith("etc/termux/bootstrap/") ||
+                clean.endsWith(".so") ||
+                clean.contains(".so.")
+            ) {
+                return true
+            }
+            return isElfHeader(header, headerLen) || isShebangHeader(header, headerLen)
+        }
+
+        fun buildTermuxExecProfileScript(runtimePrefixPath: String): String = buildString {
+            appendLine("# Export libtermux-exec preload for login shells (bash -lc / login)")
+            appendLine("if [ -z \"\${LD_PRELOAD:-}\" ]; then")
+            appendLine("  if [ -e \"$runtimePrefixPath/lib/libtermux-exec-ld-preload.so\" ]; then")
+            appendLine("    export LD_PRELOAD=\"$runtimePrefixPath/lib/libtermux-exec-ld-preload.so\"")
+            appendLine("  elif [ -e \"$runtimePrefixPath/lib/libtermux-exec.so\" ]; then")
+            appendLine("    export LD_PRELOAD=\"$runtimePrefixPath/lib/libtermux-exec.so\"")
+            appendLine("  fi")
+            appendLine("fi")
+        }
+
+        fun buildDpkgWrapperScript(
+            runtimePrefixPath: String,
+            targetAppId: String,
+        ): String {
+            val oldPrefix = TermuxPathPatcher.TERMUX_DATA_PREFIX
+            val newPrefix = "/data/data/$targetAppId"
+            return """
+                |#!$runtimePrefixPath/bin/bash
+                |set -u
+                |
+                |PREFIX="$runtimePrefixPath"
+                |export PATH="${'$'}PREFIX/bin:${'$'}{PATH:-}"
+                |OLD_PREFIX="$oldPrefix"
+                |NEW_PREFIX="$newPrefix"
+                |REAL_DPKG="${'$'}PREFIX/bin/dpkg.real"
+                |WRAPPER_SRC="${'$'}PREFIX/libexec/openmi-dpkg-wrapper.sh"
+                |
+                |ensure_wrapper() {
+                |    if [ -f "${'$'}PREFIX/bin/dpkg" ] && LC_ALL=C head -c 4 "${'$'}PREFIX/bin/dpkg" 2>/dev/null | LC_ALL=C grep -q ${'$'}'\x7fELF'; then
+                |        mv -f "${'$'}PREFIX/bin/dpkg" "${'$'}REAL_DPKG"
+                |        cp -f "${'$'}WRAPPER_SRC" "${'$'}PREFIX/bin/dpkg"
+                |        chmod 0755 "${'$'}PREFIX/bin/dpkg" "${'$'}REAL_DPKG"
+                |    fi
+                |}
+                |
+                |if [ "${'$'}{1:-}" = "--openmi-ensure-wrapper" ]; then
+                |    ensure_wrapper
+                |    exit 0
+                |fi
+                |
+                |if [ "${'$'}OLD_PREFIX" = "${'$'}NEW_PREFIX" ] || [ ! -x "${'$'}REAL_DPKG" ]; then
+                |    exec "${'$'}REAL_DPKG" "${'$'}@"
+                |fi
+                |
+                |has_deb=0
+                |for arg in "${'$'}@"; do
+                |    case "${'$'}arg" in
+                |        *.deb)
+                |            if [ -f "${'$'}arg" ]; then
+                |                has_deb=1
+                |                break
+                |            fi
+                |            ;;
+                |    esac
+                |done
+                |
+                |if [ "${'$'}has_deb" -eq 0 ]; then
+                |    exec "${'$'}REAL_DPKG" "${'$'}@"
+                |fi
+                |
+                |WORK_DIR="${'$'}(mktemp -d "${'$'}{TMPDIR:-${'$'}PREFIX/tmp}/openmi-deb.XXXXXX")" || exit 1
+                |trap 'rm -rf "${'$'}WORK_DIR"' EXIT
+                |
+                |patch_file() {
+                |    local f="${'$'}1"
+                |    LC_ALL=C grep -qF "${'$'}OLD_PREFIX" "${'$'}f" 2>/dev/null || return 0
+                |    local orig_mode=""
+                |    if [ ! -w "${'$'}f" ]; then
+                |        orig_mode="${'$'}(stat -c '%a' "${'$'}f" 2>/dev/null || true)"
+                |        chmod u+w "${'$'}f" 2>/dev/null || true
+                |    fi
+                |    local off
+                |    while IFS=: read -r off _; do
+                |        [ -n "${'$'}off" ] || continue
+                |        printf '%s' "${'$'}NEW_PREFIX" | dd of="${'$'}f" bs=1 seek="${'$'}off" conv=notrunc 2>/dev/null
+                |    done < <(LC_ALL=C grep -aobF "${'$'}OLD_PREFIX" "${'$'}f" 2>/dev/null)
+                |    if [ -n "${'$'}orig_mode" ]; then
+                |        chmod "${'$'}orig_mode" "${'$'}f" 2>/dev/null || true
+                |    fi
+                |}
+                |
+                |repack_deb() {
+                |    local src="${'$'}1"
+                |    local idx="${'$'}2"
+                |    local pkgdir="${'$'}WORK_DIR/pkg_${'$'}idx"
+                |    local out_deb="${'$'}WORK_DIR/out_${'$'}idx.deb"
+                |    mkdir -p "${'$'}pkgdir"
+                |    "${'$'}PREFIX/bin/dpkg-deb" -R "${'$'}src" "${'$'}pkgdir" >&2 || return 1
+                |
+                |    if [ -d "${'$'}pkgdir${'$'}OLD_PREFIX" ]; then
+                |        mkdir -p "${'$'}(dirname "${'$'}pkgdir${'$'}NEW_PREFIX")"
+                |        if [ -d "${'$'}pkgdir${'$'}NEW_PREFIX" ]; then
+                |            cp -a "${'$'}pkgdir${'$'}OLD_PREFIX/." "${'$'}pkgdir${'$'}NEW_PREFIX/"
+                |            rm -rf "${'$'}pkgdir${'$'}OLD_PREFIX"
+                |        else
+                |            mv "${'$'}pkgdir${'$'}OLD_PREFIX" "${'$'}pkgdir${'$'}NEW_PREFIX"
+                |        fi
+                |    fi
+                |
+                |    local link target new_target
+                |    while IFS= read -r -d '' link; do
+                |        target="${'$'}(readlink "${'$'}link" 2>/dev/null || true)"
+                |        case "${'$'}target" in
+                |            *"${'$'}OLD_PREFIX"*)
+                |                new_target="${'$'}{target//"${'$'}OLD_PREFIX"/"${'$'}NEW_PREFIX"}"
+                |                ln -sfn "${'$'}new_target" "${'$'}link"
+                |                ;;
+                |        esac
+                |    done < <(find "${'$'}pkgdir" -type l -print0 2>/dev/null)
+                |
+                |    local f
+                |    while IFS= read -r -d '' f; do
+                |        patch_file "${'$'}f"
+                |    done < <(find "${'$'}pkgdir" -type f -print0 2>/dev/null)
+                |
+                |    rm -f "${'$'}pkgdir/DEBIAN/md5sums"
+                |    "${'$'}PREFIX/bin/dpkg-deb" -Znone -b "${'$'}pkgdir" "${'$'}out_deb" >/dev/null || return 1
+                |    rm -rf "${'$'}pkgdir"
+                |    printf '%s' "${'$'}out_deb"
+                |}
+                |
+                |NEW_ARGS=()
+                |idx=0
+                |for arg in "${'$'}@"; do
+                |    case "${'$'}arg" in
+                |        *.deb)
+                |            if [ -f "${'$'}arg" ]; then
+                |                idx=${'$'}((idx + 1))
+                |                patched="${'$'}(repack_deb "${'$'}arg" "${'$'}idx")" || exit 1
+                |                NEW_ARGS+=("${'$'}patched")
+                |            else
+                |                NEW_ARGS+=("${'$'}arg")
+                |            fi
+                |            ;;
+                |        *)
+                |            NEW_ARGS+=("${'$'}arg")
+                |            ;;
+                |    esac
+                |done
+                |
+                |"${'$'}REAL_DPKG" "${'$'}{NEW_ARGS[@]}"
+                |rc=${'$'}?
+                |ensure_wrapper
+                |exit "${'$'}rc"
+                |
+            """.trimMargin()
+        }
 
         val ALLOWED_BOOTSTRAP_HOSTS: Set<String> = setOf(
             "github.com",
