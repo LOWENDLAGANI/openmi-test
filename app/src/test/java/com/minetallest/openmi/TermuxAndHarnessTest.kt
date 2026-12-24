@@ -333,6 +333,10 @@ class TermuxAndHarnessTest {
         assertTrue(wrapper.contains("NEW_PREFIX=\"/data/data/app.openmi\""))
         assertTrue(wrapper.contains("dpkg-deb"))
         assertTrue(wrapper.contains("conv=notrunc"))
+        assertTrue(wrapper.contains("dir_has_debs"))
+        assertTrue(wrapper.contains("repack_dir"))
+        assertTrue(wrapper.contains("--recursive="))
+        assertTrue(wrapper.contains("grep -arlZF"))
         assertTrue(wrapper.contains("--openmi-ensure-wrapper"))
     }
 

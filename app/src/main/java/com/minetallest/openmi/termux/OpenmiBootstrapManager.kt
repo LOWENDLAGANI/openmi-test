@@ -134,7 +134,7 @@ class OpenmiBootstrapManager(
                 val res = engine.runCommand(
                     command = TERMUX_DEV_PACK_COMMAND,
                     cwd = paths.projectsDir,
-                    timeoutMs = 300_000L,
+                    timeoutMs = 600_000L,
                     onOutputChunk = { chunk ->
                         val lastLine = chunk.lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() }
                         if (!lastLine.isNullOrBlank()) {
@@ -186,7 +186,7 @@ class OpenmiBootstrapManager(
             val res = shellEngine.runCommand(
                 command = TERMUX_DEV_PACK_COMMAND,
                 cwd = paths.projectsDir,
-                timeoutMs = 300_000L,
+                timeoutMs = 600_000L,
                 onOutputChunk = { chunk ->
                     val lastLine = chunk.lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() }
                     if (!lastLine.isNullOrBlank()) {
@@ -670,19 +670,39 @@ class OpenmiBootstrapManager(
                 |    exec "${'$'}REAL_DPKG" "${'$'}@"
                 |fi
                 |
-                |has_deb=0
+                |dir_has_debs() {
+                |    local d="${'$'}1"
+                |    [ -d "${'$'}d" ] || return 1
+                |    local hit
+                |    hit="${'$'}(find "${'$'}d" -maxdepth 1 \( -type f -o -type l \) -name '*.deb' -print -quit 2>/dev/null || true)"
+                |    [ -n "${'$'}hit" ]
+                |}
+                |
+                |needs_repack=0
                 |for arg in "${'$'}@"; do
                 |    case "${'$'}arg" in
                 |        *.deb)
                 |            if [ -f "${'$'}arg" ]; then
-                |                has_deb=1
+                |                needs_repack=1
+                |                break
+                |            fi
+                |            ;;
+                |        --recursive=*)
+                |            if dir_has_debs "${'$'}{arg#--recursive=}"; then
+                |                needs_repack=1
+                |                break
+                |            fi
+                |            ;;
+                |        *)
+                |            if [ -d "${'$'}arg" ] && dir_has_debs "${'$'}arg"; then
+                |                needs_repack=1
                 |                break
                 |            fi
                 |            ;;
                 |    esac
                 |done
                 |
-                |if [ "${'$'}has_deb" -eq 0 ]; then
+                |if [ "${'$'}needs_repack" -eq 0 ]; then
                 |    exec "${'$'}REAL_DPKG" "${'$'}@"
                 |fi
                 |
@@ -691,7 +711,7 @@ class OpenmiBootstrapManager(
                 |
                 |patch_file() {
                 |    local f="${'$'}1"
-                |    LC_ALL=C grep -qF "${'$'}OLD_PREFIX" "${'$'}f" 2>/dev/null || return 0
+                |    [ -f "${'$'}f" ] && [ ! -L "${'$'}f" ] || return 0
                 |    local orig_mode=""
                 |    if [ ! -w "${'$'}f" ]; then
                 |        orig_mode="${'$'}(stat -c '%a' "${'$'}f" 2>/dev/null || true)"
@@ -709,10 +729,8 @@ class OpenmiBootstrapManager(
                 |
                 |repack_deb() {
                 |    local src="${'$'}1"
-                |    local idx="${'$'}2"
-                |    local pkgdir="${'$'}WORK_DIR/pkg_${'$'}idx"
-                |    local out_deb="${'$'}WORK_DIR/out_${'$'}idx.deb"
-                |    mkdir -p "${'$'}pkgdir"
+                |    local out_deb="${'$'}2"
+                |    local pkgdir="${'$'}(mktemp -d "${'$'}WORK_DIR/pkg.XXXXXX")" || return 1
                 |    "${'$'}PREFIX/bin/dpkg-deb" -R "${'$'}src" "${'$'}pkgdir" >&2 || return 1
                 |
                 |    if [ -d "${'$'}pkgdir${'$'}OLD_PREFIX" ]; then
@@ -739,12 +757,24 @@ class OpenmiBootstrapManager(
                 |    local f
                 |    while IFS= read -r -d '' f; do
                 |        patch_file "${'$'}f"
-                |    done < <(find "${'$'}pkgdir" -type f -print0 2>/dev/null)
+                |    done < <(LC_ALL=C grep -arlZF "${'$'}OLD_PREFIX" "${'$'}pkgdir" 2>/dev/null)
                 |
                 |    rm -f "${'$'}pkgdir/DEBIAN/md5sums"
+                |    [ -d "${'$'}pkgdir/DEBIAN" ] && chmod 0755 "${'$'}pkgdir/DEBIAN" 2>/dev/null || true
                 |    "${'$'}PREFIX/bin/dpkg-deb" -Znone -b "${'$'}pkgdir" "${'$'}out_deb" >/dev/null || return 1
                 |    rm -rf "${'$'}pkgdir"
-                |    printf '%s' "${'$'}out_deb"
+                |}
+                |
+                |repack_dir() {
+                |    local src_dir="${'$'}1"
+                |    local out_dir="${'$'}2"
+                |    mkdir -p "${'$'}out_dir"
+                |    local entry base
+                |    while IFS= read -r -d '' entry; do
+                |        [ -f "${'$'}entry" ] || continue
+                |        base="${'$'}(basename "${'$'}entry")"
+                |        repack_deb "${'$'}entry" "${'$'}out_dir/${'$'}base" || return 1
+                |    done < <(find "${'$'}src_dir" -maxdepth 1 \( -type f -o -type l \) -name '*.deb' -print0 2>/dev/null)
                 |}
                 |
                 |NEW_ARGS=()
@@ -754,14 +784,33 @@ class OpenmiBootstrapManager(
                 |        *.deb)
                 |            if [ -f "${'$'}arg" ]; then
                 |                idx=${'$'}((idx + 1))
-                |                patched="${'$'}(repack_deb "${'$'}arg" "${'$'}idx")" || exit 1
-                |                NEW_ARGS+=("${'$'}patched")
+                |                out_deb="${'$'}WORK_DIR/out_${'$'}idx.deb"
+                |                repack_deb "${'$'}arg" "${'$'}out_deb" || exit 1
+                |                NEW_ARGS+=("${'$'}out_deb")
+                |            else
+                |                NEW_ARGS+=("${'$'}arg")
+                |            fi
+                |            ;;
+                |        --recursive=*)
+                |            dir_arg="${'$'}{arg#--recursive=}"
+                |            if dir_has_debs "${'$'}dir_arg"; then
+                |                idx=${'$'}((idx + 1))
+                |                out_dir="${'$'}WORK_DIR/dir_${'$'}idx"
+                |                repack_dir "${'$'}dir_arg" "${'$'}out_dir" || exit 1
+                |                NEW_ARGS+=("--recursive=${'$'}out_dir")
                 |            else
                 |                NEW_ARGS+=("${'$'}arg")
                 |            fi
                 |            ;;
                 |        *)
-                |            NEW_ARGS+=("${'$'}arg")
+                |            if [ -d "${'$'}arg" ] && dir_has_debs "${'$'}arg"; then
+                |                idx=${'$'}((idx + 1))
+                |                out_dir="${'$'}WORK_DIR/dir_${'$'}idx"
+                |                repack_dir "${'$'}arg" "${'$'}out_dir" || exit 1
+                |                NEW_ARGS+=("${'$'}out_dir")
+                |            else
+                |                NEW_ARGS+=("${'$'}arg")
+                |            fi
                 |            ;;
                 |    esac
                 |done
