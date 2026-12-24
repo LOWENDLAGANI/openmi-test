@@ -337,6 +337,9 @@ class TermuxAndHarnessTest {
         assertTrue(wrapper.contains("repack_dir"))
         assertTrue(wrapper.contains("--recursive="))
         assertTrue(wrapper.contains("grep -arlZF"))
+        assertTrue(wrapper.contains("preinst|postinst|prerm|postrm|config"))
+        assertTrue(wrapper.contains("--nocheck -Znone -b"))
+        assertTrue(wrapper.contains("umask 0022"))
         assertTrue(wrapper.contains("--openmi-ensure-wrapper"))
     }
 

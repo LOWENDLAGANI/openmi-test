@@ -645,6 +645,7 @@ class OpenmiBootstrapManager(
             return """
                 |#!$runtimePrefixPath/bin/bash
                 |set -u
+                |umask 0022
                 |
                 |PREFIX="$runtimePrefixPath"
                 |export PATH="${'$'}PREFIX/bin:${'$'}{PATH:-}"
@@ -760,8 +761,22 @@ class OpenmiBootstrapManager(
                 |    done < <(LC_ALL=C grep -arlZF "${'$'}OLD_PREFIX" "${'$'}pkgdir" 2>/dev/null)
                 |
                 |    rm -f "${'$'}pkgdir/DEBIAN/md5sums"
-                |    [ -d "${'$'}pkgdir/DEBIAN" ] && chmod 0755 "${'$'}pkgdir/DEBIAN" 2>/dev/null || true
-                |    "${'$'}PREFIX/bin/dpkg-deb" -Znone -b "${'$'}pkgdir" "${'$'}out_deb" >/dev/null || return 1
+                |    if [ -d "${'$'}pkgdir/DEBIAN" ]; then
+                |        chmod 0755 "${'$'}pkgdir/DEBIAN" 2>/dev/null || true
+                |        local mf
+                |        for mf in "${'$'}pkgdir/DEBIAN"/*; do
+                |            [ -f "${'$'}mf" ] || continue
+                |            case "${'$'}(basename "${'$'}mf")" in
+                |                preinst|postinst|prerm|postrm|config)
+                |                    chmod 0755 "${'$'}mf" 2>/dev/null || true
+                |                    ;;
+                |                *)
+                |                    chmod 0644 "${'$'}mf" 2>/dev/null || true
+                |                    ;;
+                |            esac
+                |        done
+                |    fi
+                |    "${'$'}PREFIX/bin/dpkg-deb" --nocheck -Znone -b "${'$'}pkgdir" "${'$'}out_deb" >/dev/null || return 1
                 |    rm -rf "${'$'}pkgdir"
                 |}
                 |
