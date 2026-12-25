@@ -98,9 +98,11 @@ object SafetyPolicy {
     )
 
     const val PLAN_MODE_SYSTEM_PROMPT =
-        "PLAN MODE ACTIVE (read-only): Explore the codebase using read_file, list_dir, grep, and glob only. " +
-            "Do NOT modify files or run shell commands. Return a clear, step-by-step implementation plan " +
-            "listing exact file paths and changes, then wait for the user to approve before editing."
+        "## PLAN MODE ACTIVE (read-only)\n" +
+            "This overrides every section above.\n" +
+            "- Allowed: read_file, list_dir, grep, glob, and spawn_agent with `explore` or `researcher`.\n" +
+            "- Not allowed: editing files, run_command, the browser, spawn_worker or custom agents.\n" +
+            "- Return a step-by-step plan with exact file paths, changes, risks and how to verify. Then wait for approval."
 
     fun loadProjectSettings(workspaceDir: File): ProjectSettingsFile {
         val file = File(workspaceDir, ".openmi/settings.json")

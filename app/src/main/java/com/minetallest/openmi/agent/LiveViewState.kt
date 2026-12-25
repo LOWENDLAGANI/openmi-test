@@ -518,9 +518,10 @@ class LiveViewController {
     ) {
         val now = System.currentTimeMillis()
         val seq = ++seqCounter
+        val canonicalToolName = SwarmSpec.canonicalToolName(toolName)
         val kind = when {
-            toolName == "run_command" -> "command"
-            toolName.startsWith("mcp__swarm__") -> "swarm"
+            canonicalToolName == "run_command" -> "command"
+            canonicalToolName.startsWith("mcp__swarm__") -> "swarm"
             else -> "tool"
         }
         val cursorKind = when (toolName) {

@@ -484,19 +484,14 @@ class OpenmiAgentController(
         }
 
         val wireMessages = mutableListOf<JsonObject>()
-        val sysPrompt = buildString {
-            append(toolExecutor.buildRuntimeSystemContext(workspaceDir))
-            append("\n\n")
-            append(SubAgents.MAIN_AGENT_HINT)
-            if (browserEnabled) {
-                append("\n\n")
-                append(BrowserTool.SYSTEM_PROMPT_HINT)
-            }
-            if (swarmMode) {
-                append("\n\n")
-                append(SwarmSpec.coordinatorSystemPrompt())
-            }
-        }
+        val settings = store.settings.value
+        val sysPrompt = SystemPrompt.joinSections(
+            SystemPrompt.buildCore(workspaceDir, paths, settings),
+            SystemPrompt.buildProjectContext(workspaceDir, paths),
+            BrowserTool.SYSTEM_PROMPT_HINT.takeIf { browserEnabled },
+            SwarmSpec.coordinatorSystemPrompt().takeIf { swarmMode },
+            SafetyPolicy.PLAN_MODE_SYSTEM_PROMPT.takeIf { settings.planMode },
+        )
         wireMessages += buildJsonObject {
             put("role", "system")
             put("content", sysPrompt)
@@ -627,7 +622,7 @@ class OpenmiAgentController(
                 )
             },
             executeTool = { tc, onLive ->
-                when (tc.toolName) {
+                when (SwarmSpec.canonicalToolName(tc.toolName)) {
                     "spawn_agent" -> {
                         runExploreSubAgent(convId, tc.arguments, workspaceDir, modelId, reasoningEffort) { line ->
                             updateAssistantMessage(convId, assistantMsgId, persist = false) { m ->
@@ -818,6 +813,13 @@ class OpenmiAgentController(
             override fun onTurnUsage(done: ChatStreamEvent.Done) {
                 _turnUsageEvents.tryEmit(done)
             }
+
+            override fun onContextTrimmed() {
+                updateAssistantMessage(convId, assistantMsgId, persist = false) { m ->
+                    if (m.contextNote.isNotBlank()) m
+                    else m.copy(contextNote = "Context auto-compacted · older tool outputs trimmed")
+                }
+            }
         }
 
         var finalError: String? = null
@@ -900,7 +902,7 @@ class OpenmiAgentController(
                 )
             },
             executeTool = { tc, onLive ->
-                when (tc.toolName) {
+                when (SwarmSpec.canonicalToolName(tc.toolName)) {
                     SwarmSpec.TOOL_POST_BOARD -> {
                         val msg = tc.arguments["message"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
                         val kind = when (tc.arguments["kind"]?.jsonPrimitive?.contentOrNull?.lowercase()) {
@@ -941,14 +943,17 @@ class OpenmiAgentController(
 
         val swarmTitle = swarmController.session.value.title
         val boardContext = swarmController.formatBoardForAgent(12)
+        val workerSettings = store.settings.value
+        val workerPrompt = SystemPrompt.joinSections(
+            SystemPrompt.buildCore(workspaceDir, paths, workerSettings),
+            SystemPrompt.buildProjectContext(workspaceDir, paths),
+            SwarmSpec.workerSystemPrompt(member.name, role, ownedFiles, swarmTitle),
+            SafetyPolicy.PLAN_MODE_SYSTEM_PROMPT.takeIf { workerSettings.planMode },
+        )
         val messages = listOf(
             buildJsonObject {
                 put("role", "system")
-                put(
-                    "content",
-                    SwarmSpec.workerSystemPrompt(member.name, role, ownedFiles, swarmTitle) +
-                        "\n\n" + toolExecutor.buildRuntimeSystemContext(workspaceDir),
-                )
+                put("content", workerPrompt)
             },
             buildJsonObject {
                 put("role", "user")
@@ -1082,15 +1087,23 @@ class OpenmiAgentController(
             summarize = { n, a -> toolExecutor.summarizeCall(n, a) },
             parallelTools = READ_ONLY_PARALLEL_TOOLS,
         )
-        val systemPrompt = when {
+        val agentPrompt = when {
             customAgent != null -> customAgent.instructions
             isResearcher -> SubAgents.RESEARCHER_SYSTEM_PROMPT
             else -> SubAgents.EXPLORE_SYSTEM_PROMPT
         }
+        val subSettings = store.settings.value
+        val subSystemPrompt = SystemPrompt.joinSections(
+            SystemPrompt.buildCore(workspaceDir, paths, subSettings),
+            SystemPrompt.buildProjectContext(workspaceDir, paths),
+            BrowserTool.SYSTEM_PROMPT_HINT.takeIf { allowResearcherBrowser },
+            agentPrompt,
+            SafetyPolicy.PLAN_MODE_SYSTEM_PROMPT.takeIf { subSettings.planMode },
+        )
         val messages = listOf(
             buildJsonObject {
                 put("role", "system")
-                put("content", systemPrompt + "\n\n" + toolExecutor.buildRuntimeSystemContext(workspaceDir))
+                put("content", subSystemPrompt)
             },
             buildJsonObject {
                 put("role", "user")

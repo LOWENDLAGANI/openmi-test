@@ -375,12 +375,17 @@ data class ChatMessage(
     val thinking: String = "",
     val failoverNote: String = "",
     val queueNote: String = "",
+    val contextNote: String = "",
+    val compactedMessageCount: Int = 0,
+    val compactedTokensSaved: Int = 0,
+    val autoCompacted: Boolean = false,
     val tools: List<ToolExecutionItem> = emptyList(),
     val segments: List<ChatSegment> = emptyList(),
     val attachments: List<ChatAttachment> = emptyList(),
     val isStreaming: Boolean = false,
     val error: String? = null,
     val timestampMs: Long = System.currentTimeMillis(),
+    val compacted: Boolean = false,
 ) {
     /** Appends a streamed thinking delta to the chronological timeline and aggregate thinking text. */
     fun withThinkingDelta(delta: String): ChatMessage {
@@ -453,6 +458,9 @@ data class ChatConversation(
     val workspacePath: String = "",
     val messages: List<ChatMessage> = emptyList(),
     val updatedAtMs: Long = System.currentTimeMillis(),
+    val lastPromptTokens: Int? = null,
+    val lastCompletionTokens: Int? = null,
+    val lastPromptChars: Int? = null,
 )
 
 @Serializable
@@ -494,6 +502,8 @@ sealed interface ChatStreamEvent {
         val passQuotaRemaining: Long? = null,
         val quotaWallet: Long? = null,
         val debtUnits: Long? = null,
+        val promptTokens: Int? = null,
+        val completionTokens: Int? = null,
     ) : ChatStreamEvent
     data class Error(val code: String, val message: String) : ChatStreamEvent
 }

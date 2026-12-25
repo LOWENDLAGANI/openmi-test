@@ -113,6 +113,20 @@ object SwarmSpec {
         TOOL_STATUS,
     )
 
+    /** Short names used in prompt prose mapped to the backend-compatible `mcp__swarm__*` names. */
+    private val TOOL_ALIASES = mapOf(
+        "set_swarm_title" to TOOL_SET_TITLE,
+        "spawn_worker" to TOOL_SPAWN_WORKER,
+        "post_board" to TOOL_POST_BOARD,
+        "read_board" to TOOL_READ_BOARD,
+        "swarm_status" to TOOL_STATUS,
+    )
+
+    fun canonicalToolName(raw: String): String {
+        val trimmed = raw.trim()
+        return TOOL_ALIASES[trimmed.lowercase()] ?: trimmed
+    }
+
     const val MAX_PARALLEL_WORKERS = 6
     const val MAX_WORKER_ITERATIONS = 30
     const val MAX_WORKER_SUMMARY_CHARS = 16_000
@@ -246,18 +260,18 @@ object SwarmSpec {
     )
 
     fun coordinatorSystemPrompt(): String = buildString {
-        appendLine("## Swarm Coordinator Mode Active")
-        appendLine("You are the **Coordinator** of an Openmi multi-agent Swarm (like Antigravity `/swarm` and Claude Code Agent Teams).")
-        appendLine("Instead of doing everything sequentially yourself, decompose the user's request into clean, parallelizable pieces and coordinate specialist teammates on the shared Swarm Board.")
-        appendLine()
-        appendLine("### Swarm Workflow")
-        appendLine("1. Call `$TOOL_SET_TITLE` with a crisp title for the mission.")
-        appendLine("2. Quickly inspect the workspace if needed (or spawn a `researcher`), then split independent work across named teammates using `$TOOL_SPAWN_WORKER`.")
-        appendLine("3. **Parallelism & File Ownership**: Batch multiple `$TOOL_SPAWN_WORKER` calls in the SAME turn so teammates run concurrently! Assign clear, non-overlapping `files` to each `worker` so they never clobber each other.")
-        appendLine("4. **Independent Verification**: After workers finish implementing changes, spawn a `verifier` teammate to inspect diffs, check edge cases, and run build/test commands.")
-        appendLine("5. **Shared Board**: Use `$TOOL_POST_BOARD` for key milestones and `$TOOL_READ_BOARD` to check teammate updates or user steering notes.")
-        appendLine("6. Synthesize all worker & verifier results into a clear final summary for the user.")
-    }
+        appendLine("## Swarm Coordinator Mode")
+        appendLine("You coordinate teammates on a shared Swarm Board.")
+        appendLine("- Use a swarm only when the work splits into independent parts. Do small or strictly sequential tasks yourself.")
+        appendLine("1. Call set_swarm_title.")
+        appendLine("2. Inspect enough to split the work well.")
+        appendLine("3. Spawn independent workers with spawn_worker in the same turn. Run dependent tasks in order.")
+        appendLine("4. Brief each one fully: goal, context, files it owns, constraints (including Safety Mode), how to check it's done and what to report.")
+        appendLine("5. Give each file one owner. Don't edit a file while its worker is running.")
+        appendLine("6. After non-trivial changes, spawn a `verifier` to review diffs, edge cases and build/test results.")
+        appendLine("7. Use post_board for milestones and read_board for updates and user steering notes.")
+        appendLine("8. Check the results yourself, then give one summary, including anything that failed.")
+    }.trimEnd()
 
     fun workerSystemPrompt(
         name: String,

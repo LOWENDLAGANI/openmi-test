@@ -94,9 +94,7 @@ class SettingsStore(context: Context) {
     }
 
     fun saveConversations(list: List<ChatConversation>, persist: Boolean = true) {
-        val capped = list.take(40).map { conv ->
-            conv.copy(messages = conv.messages.takeLast(80))
-        }
+        val capped = list.take(40)
         _conversations.value = capped
         if (persist) {
             persistConversations(capped)
@@ -108,9 +106,7 @@ class SettingsStore(context: Context) {
         persist: Boolean = true,
         transform: (List<ChatConversation>) -> List<ChatConversation>,
     ) {
-        val capped = transform(_conversations.value).take(40).map { conv ->
-            conv.copy(messages = conv.messages.takeLast(80))
-        }
+        val capped = transform(_conversations.value).take(40)
         _conversations.value = capped
         if (persist) {
             persistConversations(capped)

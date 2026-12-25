@@ -892,6 +892,36 @@ fun ChatScreen(
                         .padding(bottom = 10.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
+                    // Subtle sign when context was compacted automatically (no user prompt)
+                    val autoCompactMsg = vm.autoCompactNotice
+                    AnimatedVisibility(
+                        visible = autoCompactMsg != null,
+                        enter = fadeIn() + expandVertically(MaterialTheme.motionScheme.fastSpatialSpec()),
+                        exit = fadeOut() + shrinkVertically(MaterialTheme.motionScheme.fastSpatialSpec()),
+                    ) {
+                        Surface(
+                            shape = Pill,
+                            color = cs.secondaryContainer.copy(alpha = if (s.isOled) 0.55f else 0.92f),
+                            border = BorderStroke(1.dp, cs.secondary.copy(alpha = 0.35f)),
+                            modifier = Modifier.padding(bottom = 6.dp),
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(Sym.Compress, null, tint = cs.onSecondaryContainer, modifier = Modifier.size(14.dp))
+                                Text(
+                                    autoCompactMsg.orEmpty(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = cs.onSecondaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
                     // Compact context pills above the composer (Workspace + Effort + Tokens)
                     Row(
                         Modifier
@@ -2139,6 +2169,12 @@ private fun ChatMessageBubble(
     val fontScale = LocalFontScale.current
     val isUser = msg.role == "user"
 
+    // Compaction summaries render as a subtle inline sign instead of a full assistant bubble.
+    if (!isUser && (msg.compactedMessageCount > 0 || msg.content.startsWith("[Compacted summary of"))) {
+        CompactionSummaryCard(msg)
+        return
+    }
+
     if (isUser) {
         val imageAtts = remember(msg.attachments) { msg.attachments.filter { it.isImage } }
         val fileAtts = remember(msg.attachments) { msg.attachments.filterNot { it.isImage } }
@@ -2256,6 +2292,27 @@ private fun ChatMessageBubble(
                     style = MaterialTheme.typography.labelLargeEmphasized,
                     color = cs.onSurfaceVariant,
                 )
+            }
+
+            if (msg.contextNote.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = cs.secondaryContainer.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, cs.secondary.copy(alpha = 0.35f)),
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(Sym.Compress, null, tint = cs.onSecondaryContainer, modifier = Modifier.size(13.dp))
+                        Text(
+                            text = msg.contextNote,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.onSecondaryContainer,
+                        )
+                    }
+                }
             }
 
             if (msg.queueNote.isNotBlank()) {
@@ -2430,6 +2487,65 @@ private fun ChatMessageBubble(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Subtle expandable sign left in the chat where older messages were automatically compacted.
+ * Keeps the summary out of the normal assistant bubble flow.
+ */
+@Composable
+private fun CompactionSummaryCard(msg: ChatMessage) {
+    val cs = MaterialTheme.colorScheme
+    var expanded by remember(msg.id) { mutableStateOf(false) }
+    val count = msg.compactedMessageCount
+    val saved = msg.compactedTokensSaved
+    val subtitle = buildString {
+        if (count > 0) append("$count earlier messages summarized") else append("Earlier messages summarized")
+        if (saved > 0) append(" · ~${formatTokens(saved.toLong())} tokens saved")
+    }
+    val summaryBody = msg.content.substringAfter("\n\n", "").trim().ifBlank { msg.content.trim() }
+    Surface(
+        onClick = { expanded = !expanded },
+        shape = RoundedCornerShape(16.dp),
+        color = cs.surfaceContainerHigh.copy(alpha = 0.9f),
+        border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.35f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+            ) {
+                Icon(Sym.Compress, null, tint = cs.primary, modifier = Modifier.size(16.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = if (msg.autoCompacted) "Context auto-compacted" else "Context compacted",
+                        style = MaterialTheme.typography.labelMediumEmphasized,
+                        color = cs.onSurface,
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+                Icon(
+                    if (expanded) Sym.ExpandLess else Sym.ExpandMore,
+                    contentDescription = if (expanded) "Hide summary" else "Show summary",
+                    tint = cs.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            if (expanded) {
+                Text(
+                    text = summaryBody,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
             }
         }
     }

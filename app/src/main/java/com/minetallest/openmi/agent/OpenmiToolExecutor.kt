@@ -7,7 +7,6 @@ import com.minetallest.openmi.data.OpenmiApi
 import com.minetallest.openmi.data.TodoItem
 import com.minetallest.openmi.termux.OpenmiPaths
 import com.minetallest.openmi.termux.OpenmiShellEngine
-import com.minetallest.openmi.termux.ShellMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -53,138 +52,18 @@ class OpenmiToolExecutor(
         .followSslRedirects(false)
         .build()
 
-    fun buildRuntimeSystemContext(workspaceDir: File): String {
-        val settings = settingsProvider()
-        val effectiveMode = SafetyMode.fromWire(settings.safetyMode, settings.autoApproveCommands)
-        val mode = paths.activeShellMode
-        val shellType = when (mode) {
-            ShellMode.NATIVE_TERMUX -> "Native Termux prefix (${paths.nativeTermuxShellPath}; pkg/apt supported)"
-            ShellMode.ANDROID_SH -> "Android sh (/system/bin/sh)"
-        }
-        val memory = paths.memoryFile.takeIf { it.exists() }?.readText()?.trim().orEmpty()
-        val projectRules = ProjectRulesLoader.load(workspaceDir)
-        val customAgents = CustomAgentLoader.loadProjectAgents(workspaceDir)
-        val repoSnapshot = buildRepoSnapshot(workspaceDir)
-        return buildString {
-            appendLine("## Runtime Environment")
-            appendLine("- Host: Openmi Android (native Termux Linux)")
-            appendLine("- Package: ${paths.appPackage}")
-            appendLine("- Active Shell: $shellType")
-            if (mode == ShellMode.NATIVE_TERMUX) {
-                appendLine("- PREFIX: ${paths.prefixDir.absolutePath}")
-                appendLine("- Workspace Path: ${workspaceDir.absolutePath}")
-                appendLine("- TMPDIR: ${paths.prefixTmpDir.absolutePath}")
-                if (paths.nativeRipgrepBin != null) {
-                    appendLine("- Fast Search: native ripgrep (rg) available")
-                }
-            } else {
-                appendLine("- Workspace Root: ${workspaceDir.absolutePath}")
-                appendLine("- TMPDIR: ${paths.tmpDir.absolutePath}")
-            }
-            appendLine("- Safety Mode: ${effectiveMode.label} (${effectiveMode.description})")
-            appendLine("- Command Timeout: You choose timeout_ms (2000-600000 ms, default 30000 ms) on run_command based on expected runtime; use run_in_background=true for servers or long watchers.")
-            appendLine("- Notes: Use relative paths inside the workspace; file tools are restricted to the active workspace and Linux root folder.")
-            if (repoSnapshot.isNotBlank()) {
-                appendLine()
-                appendLine("## Workspace Snapshot")
-                appendLine(repoSnapshot)
-            }
-            if (settings.planMode) {
-                appendLine()
-                appendLine("## Plan Mode")
-                appendLine(SafetyPolicy.PLAN_MODE_SYSTEM_PROMPT)
-            }
-            if (projectRules != null) {
-                appendLine()
-                appendLine("## Project Rules (${projectRules.fileName})")
-                appendLine(projectRules.content)
-            }
-            if (customAgents.isNotEmpty()) {
-                appendLine()
-                appendLine("## Custom Helper Agents")
-                appendLine("You may call these via `spawn_agent` (`subagent_type`) in addition to `explore` and `researcher`:")
-                customAgents.forEach { a ->
-                    appendLine("- `${a.name}`: ${a.description}")
-                }
-            }
-            if (memory.isNotBlank()) {
-                appendLine()
-                appendLine("## Saved Project Memory")
-                appendLine(memory.take(3000))
-            }
-        }
-    }
+    fun buildCoreSystemPrompt(workspaceDir: File): String =
+        SystemPrompt.buildCore(workspaceDir, paths, settingsProvider())
 
-    private fun buildRepoSnapshot(workspaceDir: File): String = runCatching {
-        if (!workspaceDir.exists() || !workspaceDir.isDirectory) return@runCatching ""
-        val entries = workspaceDir.listFiles().orEmpty()
-            .filter { it.name !in DEFAULT_SKIP_DIRS }
-            .sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
-        val layout = entries.take(30).map { f ->
-            if (f.isDirectory) "${f.name}/" else f.name
-        }
-        val manifests = entries.filter { it.isFile && it.name in KNOWN_MANIFEST_FILES }.map { it.name }
-        val gitHead = File(workspaceDir, ".git/HEAD")
-        val gitBranch = if (gitHead.isFile) {
-            val headText = runCatching { gitHead.readText().trim() }.getOrDefault("")
-            if (headText.startsWith("ref: ")) headText.removePrefix("ref: refs/heads/") else headText.take(12)
-        } else {
-            null
-        }
-        val gitStatusShort = if (gitBranch != null && paths.activeShellMode == ShellMode.NATIVE_TERMUX) {
-            runCatching {
-                val gitBin = File(paths.binDir, "git")
-                if (!gitBin.isFile || !gitBin.canExecute()) return@runCatching null
-                val proc = ProcessBuilder(gitBin.absolutePath, "--no-optional-locks", "status", "--short", "-b")
-                    .directory(workspaceDir)
-                    .redirectErrorStream(true)
-                    .apply { environment().clear(); environment().putAll(paths.buildNativeTermuxEnvMap()) }
-                    .start()
-                runCatching { proc.outputStream.close() }
-                val lines = mutableListOf<String>()
-                val readerThread = Thread {
-                    runCatching {
-                        proc.inputStream.bufferedReader().useLines { seq ->
-                            for (line in seq) {
-                                synchronized(lines) {
-                                    if (lines.size < 15) lines += line else return@useLines
-                                }
-                            }
-                        }
-                    }
-                }.apply { isDaemon = true; start() }
-                val ok = proc.waitFor(1500, TimeUnit.MILLISECONDS)
-                if (!ok) {
-                    proc.destroyForcibly()
-                    readerThread.join(200)
-                    return@runCatching null
-                }
-                readerThread.join(500)
-                synchronized(lines) { lines.joinToString("\n").trim().ifBlank { null } }
-            }.getOrNull()
-        } else {
-            null
-        }
-        buildString {
-            if (gitBranch != null) {
-                appendLine("- Git Branch: $gitBranch")
-            }
-            if (!gitStatusShort.isNullOrBlank()) {
-                appendLine("- Git Status:\n  " + gitStatusShort.replace("\n", "\n  "))
-            }
-            if (manifests.isNotEmpty()) {
-                appendLine("- Manifests: ${manifests.joinToString(", ")}")
-            }
-            if (layout.isNotEmpty()) {
-                val extra = if (entries.size > 30) " (+${entries.size - 30} more)" else ""
-                append("- Top-Level: ${layout.joinToString(", ")}$extra")
-            }
-        }.trim()
-    }.getOrDefault("")
+    fun buildProjectSystemContext(workspaceDir: File): String =
+        SystemPrompt.buildProjectContext(workspaceDir, paths)
+
+    fun buildRuntimeSystemContext(workspaceDir: File): String =
+        SystemPrompt.joinSections(buildCoreSystemPrompt(workspaceDir), buildProjectSystemContext(workspaceDir))
 
     fun summarizeCall(toolName: String, args: JsonObject): Pair<String, String> {
         fun str(k: String) = args[k]?.jsonPrimitive?.contentOrNull.orEmpty()
-        return when (toolName) {
+        return when (SwarmSpec.canonicalToolName(toolName)) {
             "run_command" -> "Run" to str("command")
             "read_task_output" -> "Task log" to str("task_id")
             "read_file" -> "Read" to str("path")

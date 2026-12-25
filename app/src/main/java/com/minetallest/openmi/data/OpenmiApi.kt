@@ -754,8 +754,11 @@ class OpenmiApi(private val settingsProvider: () -> AppSettings) {
                     if (!resp.isSuccessful) {
                         val errText = resp.body.string()
                         val errObj = runCatching { json.parseToJsonElement(errText).jsonObject }.getOrNull()
-                        val code = errObj?.get("error")?.jsonPrimitive?.contentOrNull ?: "http_${resp.code}"
-                        val msg = errObj?.get("message")?.jsonPrimitive?.contentOrNull
+                        val detail = errObj?.get("error") as? JsonObject
+                        val code = (detail?.get("code") as? JsonPrimitive)?.contentOrNull
+                            ?: (errObj?.get("error") as? JsonPrimitive)?.contentOrNull ?: "http_${resp.code}"
+                        val msg = (detail?.get("message") as? JsonPrimitive)?.contentOrNull
+                            ?: (errObj?.get("message") as? JsonPrimitive)?.contentOrNull
                             ?: errText.take(300).ifBlank { "Request failed (${resp.code})" }
                         val isTransient429 = resp.code == 429 && code in setOf(
                             "rate_limited_burst",
@@ -985,6 +988,8 @@ class OpenmiApi(private val settingsProvider: () -> AppSettings) {
                 passQuotaRemaining = obj["pass_quota_remaining"]?.jsonPrimitive?.longOrNull,
                 quotaWallet = obj["quota_wallet"]?.jsonPrimitive?.longOrNull,
                 debtUnits = obj["debt_units"]?.jsonPrimitive?.longOrNull,
+                promptTokens = ((obj["usage"] as? JsonObject)?.get("prompt_tokens") as? JsonPrimitive)?.intOrNull,
+                completionTokens = ((obj["usage"] as? JsonObject)?.get("completion_tokens") as? JsonPrimitive)?.intOrNull,
             )
             "error" -> ChatStreamEvent.Error(
                 code = obj["code"]?.jsonPrimitive?.contentOrNull ?: "error",

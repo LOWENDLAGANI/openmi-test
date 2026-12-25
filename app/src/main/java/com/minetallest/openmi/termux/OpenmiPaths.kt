@@ -23,6 +23,8 @@ class OpenmiPaths(context: Context) {
     val appPackage: String = context.packageName
     val termuxPrefixAppId: String = BuildConfig.TERMUX_PREFIX_APP_ID
     val filesDir: File = context.filesDir
+    /** Root folder containing the on-device Linux runtime (`usr`, `home`, `tmp`). */
+    val linuxRootDir: File = filesDir
     val nativeLibDir: File = File(context.applicationInfo.nativeLibraryDir)
 
     // Primary Native Termux prefix paths (in-place patched to TERMUX_PREFIX_APP_ID)

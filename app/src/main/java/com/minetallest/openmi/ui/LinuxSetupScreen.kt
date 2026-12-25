@@ -1,6 +1,7 @@
 package com.minetallest.openmi.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -8,6 +9,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
@@ -32,6 +34,7 @@ fun LinuxSetupScreen(
     val devPackState by vm.devPackState.collectAsState()
     var showCustomUrl by remember { mutableStateOf(false) }
     var customUrl by remember { mutableStateOf("") }
+    var showMigrationGuide by rememberSaveable { mutableStateOf(false) }
 
     val isBusy = state is BootstrapState.Downloading ||
         state is BootstrapState.Extracting ||
@@ -94,6 +97,11 @@ fun LinuxSetupScreen(
                     )
                 }
             }
+
+            OptionalMigrationGuideCard(
+                expanded = showMigrationGuide,
+                onToggle = { showMigrationGuide = !showMigrationGuide },
+            )
 
             Surface(
                 shape = RoundedCornerShape(20.dp),
@@ -311,6 +319,107 @@ fun LinuxSetupScreen(
             }
 
             Spacer(Modifier.height(12.dp))
+        }
+    }
+}
+
+@Composable
+private fun OptionalMigrationGuideCard(
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = cs.surfaceContainerLow,
+        border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.35f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .springClick(RoundedCornerShape(20.dp), onClick = onToggle)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(Sym.HelpOutline, null, tint = cs.primary, modifier = Modifier.size(18.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Upgrading from Openmi 1.x? (Optional)",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                    Text(
+                        "Tap for backup and switch-over steps. Skip if this is a fresh install.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                }
+                Icon(
+                    if (expanded) Sym.ExpandLess else Sym.ExpandMore,
+                    contentDescription = if (expanded) "Hide migration steps" else "Show migration steps",
+                    tint = cs.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            AnimatedVisibility(expanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MigrationStep(
+                        number = "1",
+                        title = "Back up first",
+                        detail = "In the old Openmi app, export workspaces as ZIP and save any chats you want to keep. Account, credits, and provider keys stay in the cloud; chats, settings, and workspace files are local to the old app.",
+                    )
+                    MigrationStep(
+                        number = "2",
+                        title = "Install Openmi 2.0.0 alongside it",
+                        detail = "The new app uses the app.openmi package ID, so you can keep the old app installed until you confirm everything works.",
+                    )
+                    MigrationStep(
+                        number = "3",
+                        title = "Sign in and set up Termux here",
+                        detail = "Use the same account, then install the Termux core above and let the AI Dev Pack finish.",
+                    )
+                    MigrationStep(
+                        number = "4",
+                        title = "Uninstall the old app",
+                        detail = "Once your files and sign-in are confirmed, remove the old Openmi (com.minetallest.openmi) so openmi:// links don't open the wrong app.",
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MigrationStep(
+    number: String,
+    title: String,
+    detail: String,
+) {
+    val cs = MaterialTheme.colorScheme
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Surface(shape = Pill, color = cs.primaryContainer) {
+            Text(
+                number,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = cs.onPrimaryContainer,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                color = cs.onSurface,
+            )
+            Text(
+                detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.onSurfaceVariant,
+            )
         }
     }
 }

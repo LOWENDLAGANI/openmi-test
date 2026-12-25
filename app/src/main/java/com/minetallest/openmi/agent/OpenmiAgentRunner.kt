@@ -45,6 +45,8 @@ interface AgentHooks {
     fun onTurnEnd() {}
     /** Called when a turn finishes streaming with server-reported usage/balance. */
     fun onTurnUsage(done: ChatStreamEvent.Done) {}
+    /** Called when verbose older tool outputs were automatically trimmed to fit the context budget. */
+    fun onContextTrimmed() {}
 
     object None : AgentHooks
 }
@@ -111,7 +113,8 @@ class OpenmiAgentRunner(
         hooks: AgentHooks,
     ): ToolExecutionOutput {
         val allowed = cfg.allowedTools
-        if (allowed != null && tc.toolName !in allowed && tc.toolName !in SwarmSpec.ALL_SWARM_TOOLS) {
+        val canonicalName = SwarmSpec.canonicalToolName(tc.toolName)
+        if (allowed != null && canonicalName !in allowed && canonicalName !in SwarmSpec.ALL_SWARM_TOOLS) {
             val msg = "Tool ${tc.toolName} is not allowed for this sub-agent"
             val refused = ToolExecutionOutput(msg, exitCode = 1)
             hooks.onToolDone(tc, refused, 0L)
@@ -146,7 +149,9 @@ class OpenmiAgentRunner(
             }
             iteration++
             currentCoroutineContext().ensureActive()
-            cfg.maxHistoryChars?.let { SubAgents.trimHistory(wire, it) }
+            cfg.maxHistoryChars?.let { maxChars ->
+                if (SubAgents.trimHistory(wire, maxChars)) hooks.onContextTrimmed()
+            }
 
             // Re-inject the active todo checklist on every iteration so the model never loses its plan
             // after history trimming, without accumulating duplicate copies in `wire`.

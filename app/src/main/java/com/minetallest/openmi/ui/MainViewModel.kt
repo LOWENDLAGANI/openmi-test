@@ -248,6 +248,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var activeTodos by mutableStateOf(agentController.activeTodos.value)
         private set
+    // Small non-blocking UI sign shown after automatic context compaction (never asks the user).
+    var autoCompactNotice by mutableStateOf<String?>(null)
+        private set
+    private var autoCompactNoticeJob: Job? = null
     var pendingChatAttachments by mutableStateOf<List<ChatAttachment>>(emptyList())
         private set
     var isPreparingAttachment by mutableStateOf(false)
@@ -338,6 +342,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     refreshCreditsOnly()
                 } else {
                     refreshAccountData()
+                }
+                if (ev.conversationId.isNotBlank()) {
+                    autoCompactConversationIfNeeded(
+                        convId = ev.conversationId,
+                        announce = ev.conversationId == activeConversationId,
+                    )
                 }
             }
         }
@@ -1736,6 +1746,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showToast(if (next) "Plan Mode ON (read-only)" else "Plan Mode OFF (editing enabled)")
     }
 
+    private fun maybeAutoCompact(messages: List<ChatMessage>): com.minetallest.openmi.agent.CompactConversationResult? {
+        if (!com.minetallest.openmi.agent.ChatCompactionAndExport.shouldAutoCompact(messages)) return null
+        val result = com.minetallest.openmi.agent.ChatCompactionAndExport.compact(
+            messages = messages,
+            keepRecent = com.minetallest.openmi.agent.ChatCompactionAndExport.AUTO_COMPACT_KEEP_RECENT,
+            autoCompacted = true,
+        )
+        return result.takeIf { it.messagesAfter < it.messagesBefore }
+    }
+
+    private fun announceAutoCompact(result: com.minetallest.openmi.agent.CompactConversationResult) {
+        val summarized = result.newMessages.firstOrNull()?.compactedMessageCount
+            ?.takeIf { it > 0 }
+            ?: (result.messagesBefore - result.messagesAfter).coerceAtLeast(1)
+        val saved = result.estimatedTokensSaved
+        val msg = buildString {
+            append("Context auto-compacted · $summarized messages summarized")
+            if (saved > 0) append(" · ~${formatTokens(saved.toLong())} tokens saved")
+        }
+        autoCompactNotice = msg
+        autoCompactNoticeJob?.cancel()
+        autoCompactNoticeJob = viewModelScope.launch {
+            delay(6500L)
+            if (autoCompactNotice == msg) autoCompactNotice = null
+        }
+    }
+
+    private fun autoCompactConversationIfNeeded(
+        convId: String,
+        announce: Boolean = true,
+    ): com.minetallest.openmi.agent.CompactConversationResult? {
+        var result: com.minetallest.openmi.agent.CompactConversationResult? = null
+        store.updateConversations(persist = true) { list ->
+            list.map { conv ->
+                if (conv.id != convId) conv else {
+                    val compacted = maybeAutoCompact(conv.messages)
+                    if (compacted != null) {
+                        result = compacted
+                        conv.copy(messages = compacted.newMessages, updatedAtMs = System.currentTimeMillis())
+                    } else conv
+                }
+            }
+        }
+        val compacted = result
+        if (compacted != null && announce) announceAutoCompact(compacted)
+        return compacted
+    }
+
     fun compactActiveConversation(focus: String? = null) {
         val conv = activeConversation()
         val result = com.minetallest.openmi.agent.ChatCompactionAndExport.compact(
@@ -1960,9 +2018,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             conv.title
         }
 
+        var autoCompactedMessages: com.minetallest.openmi.agent.CompactConversationResult? = null
         updateConversation(convId, persist = true) { c ->
-            c.copy(title = newTitle, messages = c.messages + userMsg)
+            val withUser = c.copy(title = newTitle, messages = c.messages + userMsg)
+            val compacted = maybeAutoCompact(withUser.messages)
+            if (compacted != null) {
+                autoCompactedMessages = compacted
+                withUser.copy(messages = compacted.newMessages)
+            } else {
+                withUser
+            }
         }
+        autoCompactedMessages?.let { announceAutoCompact(it) }
 
         val workspaceDir = activeWorkspaceDir(ensureExists = true)
         val modelId = settings.value.selectedModel.ifBlank { "openmi-default" }
