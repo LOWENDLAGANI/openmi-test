@@ -1,5 +1,6 @@
 package com.minetallest.openmi.agent
 
+import com.minetallest.openmi.data.ApiException
 import com.minetallest.openmi.data.ChatStreamEvent
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -30,6 +31,14 @@ data class RunConfig(
     val maxHistoryChars: Int? = null,
     /** On error/iteration limit, ask once (tool-free) for a summary of what was found. */
     val finalizeOnFailure: Boolean = false,
+    /** Model context window used by the token-budget compaction preflight. */
+    val modelContextLimit: Int? = null,
+    /** Alias accepted for callers that only know the model's context window size. */
+    val contextLimit: Int? = null,
+    /** Real prompt-token usage recorded on the conversation for the previous request. */
+    val initialPromptTokens: Int? = null,
+    /** Active conversation chars paired with [initialPromptTokens]. */
+    val initialPromptChars: Int? = null,
 )
 
 /** UI/observer callbacks. All invoked on the caller's coroutine context. */
@@ -47,6 +56,8 @@ interface AgentHooks {
     fun onTurnUsage(done: ChatStreamEvent.Done) {}
     /** Called when verbose older tool outputs were automatically trimmed to fit the context budget. */
     fun onContextTrimmed() {}
+    /** Called when Stage 2 folded older history into a structured handoff checkpoint. */
+    fun onContextCompacted(summary: String, summarizedMessages: Int, prunedToolOutputs: Int) {}
 
     object None : AgentHooks
 }
@@ -65,6 +76,8 @@ class OpenmiAgentRunner(
     private val timeMs: () -> Long = System::currentTimeMillis,
     /** Supplies the latest active todo checklist to re-inject on every iteration. */
     private val activeTodosProvider: (() -> String?)? = null,
+    /** Optional LLM-backed Stage 2 summarizer; falls back to a local structured checkpoint. */
+    private val summarizeHistory: (suspend (List<JsonObject>) -> String?)? = null,
 ) {
     private class Turn(
         val text: String,
@@ -72,12 +85,20 @@ class OpenmiAgentRunner(
         val error: String?,
         val finishReason: String = "stop",
         val hadThinking: Boolean = false,
+        val errorCode: String? = null,
+        val statusCode: Int? = null,
+        val promptTokens: Int? = null,
+        val completionTokens: Int? = null,
     )
 
     private suspend fun streamTurn(wire: List<JsonObject>, allowed: List<String>?, hooks: AgentHooks): Turn {
         val calls = mutableListOf<ChatStreamEvent.ToolCall>()
         val text = StringBuilder()
         var error: String? = null
+        var errorCode: String? = null
+        var statusCode: Int? = null
+        var promptTokens: Int? = null
+        var completionTokens: Int? = null
         var finishReason = "stop"
         var hadThinking = false
         try {
@@ -92,9 +113,14 @@ class OpenmiAgentRunner(
                     is ChatStreamEvent.QueueStatus -> hooks.onQueueStatus(ev.status, ev.position, ev.estimatedWaitSec, ev.tier, ev.pool)
                     is ChatStreamEvent.QueueHandoff -> hooks.onQueueStatus("waiting", ev.position, ev.estimatedWaitSec, ev.tier, ev.pool)
                     is ChatStreamEvent.ToolCall -> calls += ev
-                    is ChatStreamEvent.Error -> error = ev.message
+                    is ChatStreamEvent.Error -> {
+                        error = ev.message
+                        errorCode = ev.code
+                    }
                     is ChatStreamEvent.Done -> {
                         ev.finishReason?.takeIf { it.isNotBlank() }?.let { finishReason = it }
+                        if (ev.promptTokens != null) promptTokens = ev.promptTokens
+                        if (ev.completionTokens != null) completionTokens = ev.completionTokens
                         hooks.onTurnUsage(ev)
                     }
                 }
@@ -103,8 +129,21 @@ class OpenmiAgentRunner(
             throw e
         } catch (e: Exception) {
             error = e.message ?: "Request failed"
+            val apiErr = e as? ApiException
+            errorCode = apiErr?.errorCode ?: e.javaClass.simpleName
+            statusCode = apiErr?.statusCode
         }
-        return Turn(text.toString(), calls, error, finishReason, hadThinking)
+        return Turn(
+            text = text.toString(),
+            calls = calls,
+            error = error,
+            finishReason = finishReason,
+            hadThinking = hadThinking,
+            errorCode = errorCode,
+            statusCode = statusCode,
+            promptTokens = promptTokens,
+            completionTokens = completionTokens,
+        )
     }
 
     private suspend fun runTool(
@@ -141,6 +180,10 @@ class OpenmiAgentRunner(
         var ranAnyTool = false
         var lastFailSignature: String? = null
         var consecutiveFailCount = 0
+        var trackedPromptTokens: Int? = cfg.initialPromptTokens
+        var trackedPromptChars: Int? = cfg.initialPromptChars
+        var overflowRetried = false
+        val contextLimit = cfg.modelContextLimit ?: cfg.contextLimit ?: ChatCompactionAndExport.FALLBACK_CONTEXT_LIMIT
 
         while (true) {
             if (iteration >= cfg.maxIterations) {
@@ -151,6 +194,32 @@ class OpenmiAgentRunner(
             currentCoroutineContext().ensureActive()
             cfg.maxHistoryChars?.let { maxChars ->
                 if (SubAgents.trimHistory(wire, maxChars)) hooks.onContextTrimmed()
+            }
+
+            // Token-budget preflight before every LLM request in the agentic loop.
+            val preflight = ChatCompactionAndExport.compactWireMessages(
+                messages = wire,
+                contextLimit = contextLimit,
+                lastPromptTokens = trackedPromptTokens,
+                lastPromptChars = trackedPromptChars,
+                summarize = summarizeHistory,
+            )
+            if (preflight.changed) {
+                wire.clear()
+                wire.addAll(preflight.messages)
+                if (preflight.usedSummary) {
+                    trackedPromptTokens = null
+                    trackedPromptChars = null
+                    hooks.onContextCompacted(
+                        summary = preflight.summaryBody.orEmpty(),
+                        summarizedMessages = preflight.summarizedMessages,
+                        prunedToolOutputs = preflight.prunedToolOutputs,
+                    )
+                } else {
+                    if (preflight.prunedToolOutputs > 0) hooks.onContextTrimmed()
+                    trackedPromptTokens = preflight.estimatedTokensAfter
+                    trackedPromptChars = ChatCompactionAndExport.wireTotalChars(wire)
+                }
             }
 
             // Re-inject the active todo checklist on every iteration so the model never loses its plan
@@ -164,9 +233,48 @@ class OpenmiAgentRunner(
             } else {
                 wire
             }
+            val requestBaseChars = ChatCompactionAndExport.wireTotalChars(wire)
 
             requests++
             val turn = streamTurn(requestWire, cfg.allowedTools, hooks)
+            if (turn.promptTokens != null) {
+                trackedPromptTokens = turn.promptTokens
+                trackedPromptChars = requestBaseChars
+            }
+
+            if (turn.error != null &&
+                ChatCompactionAndExport.isContextOverflowError(turn.error, turn.errorCode, turn.statusCode) &&
+                !overflowRetried
+            ) {
+                overflowRetried = true
+                // Provider rejected the payload as too long: force a Stage 2 checkpoint pass and
+                // retry the same API call once automatically.
+                val forced = ChatCompactionAndExport.compactWireMessages(
+                    messages = wire,
+                    contextLimit = contextLimit,
+                    lastPromptTokens = trackedPromptTokens,
+                    lastPromptChars = trackedPromptChars,
+                    forceSummary = true,
+                    summarize = summarizeHistory,
+                )
+                if (forced.changed) {
+                    wire.clear()
+                    wire.addAll(forced.messages)
+                    if (forced.usedSummary) {
+                        trackedPromptTokens = null
+                        trackedPromptChars = null
+                        hooks.onContextCompacted(
+                            summary = forced.summaryBody.orEmpty(),
+                            summarizedMessages = forced.summarizedMessages,
+                            prunedToolOutputs = forced.prunedToolOutputs,
+                        )
+                    } else if (forced.prunedToolOutputs > 0) {
+                        hooks.onContextTrimmed()
+                    }
+                }
+                continue
+            }
+            if (turn.error == null) overflowRetried = false
             if (turn.text.isNotEmpty()) lastText = turn.text
             if (turn.error != null) { failure = turn.error; break }
             if (turn.calls.isNotEmpty()) {

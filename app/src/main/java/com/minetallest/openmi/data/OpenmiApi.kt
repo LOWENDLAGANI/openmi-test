@@ -982,15 +982,23 @@ class OpenmiApi(private val settingsProvider: () -> AppSettings) {
                 }
                 ChatStreamEvent.ToolCall(callId, toolName, argsObj)
             }
-            "done" -> ChatStreamEvent.Done(
-                finishReason = obj["finish_reason"]?.jsonPrimitive?.contentOrNull,
-                chargedUnits = obj["charged_units"]?.jsonPrimitive?.longOrNull,
-                passQuotaRemaining = obj["pass_quota_remaining"]?.jsonPrimitive?.longOrNull,
-                quotaWallet = obj["quota_wallet"]?.jsonPrimitive?.longOrNull,
-                debtUnits = obj["debt_units"]?.jsonPrimitive?.longOrNull,
-                promptTokens = ((obj["usage"] as? JsonObject)?.get("prompt_tokens") as? JsonPrimitive)?.intOrNull,
-                completionTokens = ((obj["usage"] as? JsonObject)?.get("completion_tokens") as? JsonPrimitive)?.intOrNull,
-            )
+            "done" -> {
+                val usageObj = (obj["usage"] as? JsonObject)
+                    ?: ((obj["metadata"] as? JsonObject)?.get("usage") as? JsonObject)
+                    ?: ((obj["response"] as? JsonObject)?.get("usage") as? JsonObject)
+                fun usageInt(key: String): Int? =
+                    (usageObj?.get(key) as? JsonPrimitive)?.intOrNull
+                        ?: (obj[key] as? JsonPrimitive)?.intOrNull
+                ChatStreamEvent.Done(
+                    finishReason = obj["finish_reason"]?.jsonPrimitive?.contentOrNull,
+                    chargedUnits = obj["charged_units"]?.jsonPrimitive?.longOrNull,
+                    passQuotaRemaining = obj["pass_quota_remaining"]?.jsonPrimitive?.longOrNull,
+                    quotaWallet = obj["quota_wallet"]?.jsonPrimitive?.longOrNull,
+                    debtUnits = obj["debt_units"]?.jsonPrimitive?.longOrNull,
+                    promptTokens = usageInt("prompt_tokens"),
+                    completionTokens = usageInt("completion_tokens"),
+                )
+            }
             "error" -> ChatStreamEvent.Error(
                 code = obj["code"]?.jsonPrimitive?.contentOrNull ?: "error",
                 message = obj["message"]?.jsonPrimitive?.contentOrNull ?: "Unknown stream error",

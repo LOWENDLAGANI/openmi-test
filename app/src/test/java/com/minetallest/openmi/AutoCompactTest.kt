@@ -5,34 +5,347 @@ import com.minetallest.openmi.agent.ChatCompactionAndExport
 import com.minetallest.openmi.agent.OpenmiAgentRunner
 import com.minetallest.openmi.agent.RunConfig
 import com.minetallest.openmi.agent.ToolExecutionOutput
+import com.minetallest.openmi.data.ApiException
 import com.minetallest.openmi.data.ChatMessage
 import com.minetallest.openmi.data.ChatStreamEvent
+import com.minetallest.openmi.data.ToolExecutionItem
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AutoCompactTest {
 
     @Test
-    fun shouldAutoCompactTriggersOnMessageCountOrOlderChars() {
+    fun shouldAutoCompactUsesTokenBudgetAndPromptUsage() {
         val short = List(10) { i ->
             ChatMessage(id = "m$i", role = if (i % 2 == 0) "user" else "assistant", content = "hello")
         }
-        assertFalse(ChatCompactionAndExport.shouldAutoCompact(short))
+        assertFalse(ChatCompactionAndExport.shouldAutoCompact(short, 128_000))
 
-        val many = List(ChatCompactionAndExport.AUTO_COMPACT_TRIGGER_MESSAGES + 1) { i ->
-            ChatMessage(id = "m$i", role = "assistant", content = "hi")
+        // 128k context with 15% buffer = 108,800 token threshold.
+        val nearLimit = List(10) { i ->
+            ChatMessage(id = "n$i", role = if (i % 2 == 0) "user" else "assistant", content = "x".repeat(3_500))
         }
-        assertTrue(ChatCompactionAndExport.shouldAutoCompact(many))
+        val activeChars = ChatCompactionAndExport.activeChars(nearLimit)
+        // lastPromptTokens 100k + 35k delta chars => 110k tokens >= threshold.
+        assertEquals(100_000 + (35_000 / 3.5).toInt(), ChatCompactionAndExport.estimateContextTokens(
+            messages = nearLimit,
+            lastPromptTokens = 100_000,
+            lastPromptChars = 0,
+        ))
+        assertTrue(
+            ChatCompactionAndExport.shouldAutoCompact(
+                messages = nearLimit,
+                contextLimit = 128_000,
+                lastPromptTokens = 100_000,
+                lastPromptChars = 0,
+            ),
+        )
+        assertFalse(
+            ChatCompactionAndExport.shouldAutoCompact(
+                messages = nearLimit,
+                contextLimit = 128_000,
+                lastPromptTokens = 50_000,
+                lastPromptChars = activeChars,
+            ),
+        )
 
+        // Without provider usage, fall back to chars / 3.5.
         val huge = List(10) { i ->
             ChatMessage(id = "h$i", role = "assistant", content = "x".repeat(50_000))
         }
-        assertTrue(ChatCompactionAndExport.shouldAutoCompact(huge))
+        assertEquals((500_000 / 3.5).toInt(), ChatCompactionAndExport.estimateContextTokens(huge))
+        assertTrue(ChatCompactionAndExport.shouldAutoCompact(huge, 128_000))
+    }
+
+    @Test
+    fun recentTailProtectsFifteenThousandTokensWithFourMessageFloor() {
+        val msgs = List(10) { i ->
+            ChatMessage(
+                id = "t$i",
+                role = if (i % 2 == 0) "user" else "assistant",
+                content = "x".repeat(60_000),
+            )
+        }
+        // Newest message alone exceeds 15k tokens, so the 4-message floor wins.
+        assertEquals(6, ChatCompactionAndExport.findRecentTailStart(msgs))
+    }
+
+    @Test
+    fun cutPointNeverSeparatesToolCallFromToolResult() {
+        val wire = listOf(
+            buildJsonObject { put("role", "system"); put("content", "sys") },
+            buildJsonObject { put("role", "user"); put("content", "do task") },
+            buildJsonObject {
+                put("role", "assistant")
+                put("content", "running")
+                putJsonArray("tool_calls") {
+                    addJsonObject {
+                        put("id", "tc1")
+                        put("type", "function")
+                        putJsonObject("function") {
+                            put("name", "read_file")
+                            put("arguments", "{}")
+                        }
+                    }
+                }
+            },
+            buildJsonObject {
+                put("role", "tool")
+                put("tool_call_id", "tc1")
+                put("name", "read_file")
+                put("content", "result")
+            },
+            buildJsonObject { put("role", "assistant"); put("content", "done") },
+        )
+        // Raw cut at the tool result must move backward to the user boundary, keeping the
+        // assistant tool_calls message paired with its tool result in the recent tail.
+        assertEquals(1, ChatCompactionAndExport.alignWireCutPoint(wire, 3))
+    }
+
+    @Test
+    fun pruningOldToolOutputsSkipsLlmSummaryWhenUnderThreshold() = runBlocking {
+        val bigTool = ToolExecutionItem(
+            callId = "tc1",
+            toolName = "read_file",
+            summary = "read_file main.kt",
+            inputPreview = "main.kt",
+            output = "x".repeat(300_000),
+            isRunning = false,
+        )
+        val oldAssistant = ChatMessage(
+            id = "old",
+            role = "assistant",
+            content = "Read file",
+            tools = listOf(bigTool),
+        )
+        val recent = List(4) { i ->
+            ChatMessage(
+                id = "r$i",
+                role = if (i % 2 == 0) "user" else "assistant",
+                content = "y".repeat(15_000),
+            )
+        }
+        val msgs = listOf(oldAssistant) + recent
+        var summaryCalls = 0
+        val res = ChatCompactionAndExport.compactConversationForContext(
+            messages = msgs,
+            contextLimit = 128_000,
+            lastPromptTokens = 90_000,
+            lastPromptChars = 0,
+            summarize = {
+                summaryCalls++
+                "SHOULD NOT BE CALLED"
+            },
+        )
+        assertEquals(0, summaryCalls)
+        assertTrue(res.prunedToolOutputs > 0)
+        assertFalse(res.usedSummary)
+        assertEquals(ChatCompactionAndExport.PRUNED_TOOL_OUTPUT, res.newMessages.first().tools.first().output)
+    }
+
+    @Test
+    fun pruningThenSummaryMarksArchivedMessagesAndSkipsWhenPruningSuffices() = runBlocking {
+        val bigTool = ToolExecutionItem(
+            callId = "tc1",
+            toolName = "read_file",
+            summary = "read_file main.kt",
+            inputPreview = "main.kt",
+            output = "x".repeat(300_000),
+            isRunning = false,
+        )
+        val oldAssistant = ChatMessage(
+            id = "old",
+            role = "assistant",
+            content = "Read file",
+            tools = listOf(bigTool),
+        )
+        val recent = List(4) { i ->
+            ChatMessage(
+                id = "r$i",
+                role = if (i % 2 == 0) "user" else "assistant",
+                content = "y".repeat(15_000),
+            )
+        }
+        val msgs = listOf(oldAssistant) + recent
+        var summaryCalls = 0
+        val res = ChatCompactionAndExport.compactConversationForContext(
+            messages = msgs,
+            contextLimit = 128_000,
+            lastPromptTokens = 110_000,
+            lastPromptChars = 0,
+            autoCompacted = true,
+            summarize = {
+                summaryCalls++
+                "## User Goal\nBuild it\n## Files Modified/Read\n- main.kt\n## Key Decisions & State\n- state\n## Next Step\n- continue"
+            },
+        )
+        assertEquals(1, summaryCalls)
+        assertTrue(res.usedSummary)
+        assertEquals(1, res.summarizedMessages)
+        assertEquals(1 + 4, res.messagesAfter)
+        // Archived message remains visible in scrollback but is marked compacted and not sent.
+        val archived = res.newMessages.first { it.id == "old" }
+        assertTrue(archived.compacted)
+        val summary = res.newMessages.first { it.compactedMessageCount > 0 }
+        assertTrue(summary.content.contains("## User Goal"))
+        assertTrue(summary.content.contains("## Files Read".replace("Files Read", "Files Modified/Read")))
+        // Only active summary + recent tail count toward future context.
+        assertEquals(5, ChatCompactionAndExport.activeMessageCount(res.newMessages))
+    }
+
+    @Test
+    fun wirePreflightPrunesOldToolOutputBeforeCallingSummarizer() = runBlocking {
+        val messages = listOf(
+            buildJsonObject { put("role", "system"); put("content", "sys") },
+            buildJsonObject { put("role", "user"); put("content", "task") },
+            buildJsonObject {
+                put("role", "assistant")
+                put("content", "reading")
+                putJsonArray("tool_calls") {
+                    addJsonObject {
+                        put("id", "tc1")
+                        put("type", "function")
+                        putJsonObject("function") {
+                            put("name", "read_file")
+                            put("arguments", "{}")
+                        }
+                    }
+                }
+            },
+            buildJsonObject {
+                put("role", "tool")
+                put("tool_call_id", "tc1")
+                put("name", "read_file")
+                put("content", "x".repeat(300_000))
+            },
+        ) + List(4) { i ->
+            buildJsonObject {
+                put("role", if (i % 2 == 0) "assistant" else "user")
+                put("content", "y".repeat(15_000))
+            }
+        }
+        var summaryCalls = 0
+        val res = ChatCompactionAndExport.compactWireMessages(
+            messages = messages,
+            contextLimit = 128_000,
+            lastPromptTokens = 90_000,
+            lastPromptChars = 0,
+            summarize = {
+                summaryCalls++
+                "SHOULD NOT RUN"
+            },
+        )
+        assertEquals(0, summaryCalls)
+        assertTrue(res.prunedToolOutputs > 0)
+        assertFalse(res.usedSummary)
+        assertEquals(
+            ChatCompactionAndExport.PRUNED_TOOL_OUTPUT,
+            res.messages[3]["content"]?.jsonPrimitive?.contentOrNull,
+        )
+    }
+
+    @Test
+    fun overflowRetryForcesStage2CompactionAndRetriesOnce() = runBlocking {
+        var calls = 0
+        val runner = OpenmiAgentRunner(
+            stream = { _, _, onEvent ->
+                calls++
+                if (calls == 1) {
+                    throw ApiException(400, "context_length_exceeded", "maximum context length exceeded")
+                }
+                onEvent(ChatStreamEvent.TextDelta("ok"))
+                onEvent(ChatStreamEvent.Done(finishReason = "stop"))
+            },
+            executeTool = { _, _ -> ToolExecutionOutput("ok") },
+        )
+        val big = "z".repeat(20_000)
+        val wire = mutableListOf(
+            buildJsonObject { put("role", "system"); put("content", "sys") },
+            buildJsonObject { put("role", "user"); put("content", "task") },
+        )
+        repeat(5) { i ->
+            wire += buildJsonObject { put("role", "assistant"); put("content", "a$i $big") }
+            wire += buildJsonObject { put("role", "user"); put("content", "u$i $big") }
+        }
+        val res = runner.run(wire, RunConfig(modelContextLimit = 128_000), AgentHooks.None)
+        assertNull(res.error)
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun overflowRetrySendsCheckpointOnRetriedRequest() = runBlocking {
+        var calls = 0
+        val seen = mutableListOf<List<JsonObject>>()
+        val runner = OpenmiAgentRunner(
+            stream = { msgs, _, onEvent ->
+                calls++
+                seen += msgs
+                if (calls == 1) {
+                    throw ApiException(413, "payload_too_large", "too many tokens in request")
+                }
+                onEvent(ChatStreamEvent.TextDelta("ok"))
+                onEvent(ChatStreamEvent.Done(finishReason = "stop"))
+            },
+            executeTool = { _, _ -> ToolExecutionOutput("ok") },
+        )
+        val big = "z".repeat(20_000)
+        val wire = mutableListOf(
+            buildJsonObject { put("role", "system"); put("content", "sys") },
+            buildJsonObject { put("role", "user"); put("content", "task") },
+        )
+        repeat(5) { i ->
+            wire += buildJsonObject { put("role", "assistant"); put("content", "a$i $big") }
+            wire += buildJsonObject { put("role", "user"); put("content", "u$i $big") }
+        }
+        runner.run(wire, RunConfig(modelContextLimit = 128_000), AgentHooks.None)
+        assertEquals(2, calls)
+        assertTrue(
+            seen[1].any { msg ->
+                msg["content"]?.jsonPrimitive?.contentOrNull?.contains("## User Goal") == true
+            },
+        )
+    }
+
+    @Test
+    fun longTinyConversationCompactsByActiveMessageCountAndIgnoresArchived() {
+        val active = List(201) { i ->
+            ChatMessage(
+                id = "m$i",
+                role = if (i % 2 == 0) "user" else "assistant",
+                content = "hi",
+            )
+        }
+        assertTrue(ChatCompactionAndExport.shouldAutoCompact(active, 128_000))
+        val res = ChatCompactionAndExport.compactForContext(
+            messages = active,
+            contextLimit = 128_000,
+            autoCompacted = true,
+        )
+        assertTrue(res.usedSummary)
+        assertTrue(res.summarizedMessages > 0)
+        assertTrue(ChatCompactionAndExport.activeMessageCount(res.newMessages) <= 5)
+        assertTrue(res.newMessages.any { it.compacted })
+
+        // Archived messages remain in the UI list but never count toward the 200 message guard.
+        val withArchived = List(150) { i ->
+            ChatMessage(id = "old$i", role = "user", content = "old", compacted = true)
+        } + List(50) { i ->
+            ChatMessage(id = "live$i", role = "user", content = "live")
+        }
+        assertFalse(ChatCompactionAndExport.shouldAutoCompact(withArchived, 128_000))
+        assertEquals(50, ChatCompactionAndExport.activeMessageCount(withArchived))
     }
 
     @Test

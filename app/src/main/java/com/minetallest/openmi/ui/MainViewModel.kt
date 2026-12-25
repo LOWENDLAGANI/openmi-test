@@ -1746,23 +1746,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showToast(if (next) "Plan Mode ON (read-only)" else "Plan Mode OFF (editing enabled)")
     }
 
-    private fun maybeAutoCompact(messages: List<ChatMessage>): com.minetallest.openmi.agent.CompactConversationResult? {
-        if (!com.minetallest.openmi.agent.ChatCompactionAndExport.shouldAutoCompact(messages)) return null
-        val result = com.minetallest.openmi.agent.ChatCompactionAndExport.compact(
-            messages = messages,
-            keepRecent = com.minetallest.openmi.agent.ChatCompactionAndExport.AUTO_COMPACT_KEEP_RECENT,
+    private fun maybeAutoCompact(conv: ChatConversation): com.minetallest.openmi.agent.CompactConversationResult? {
+        val limit = activeModelInfo()?.contextWindow
+        if (!com.minetallest.openmi.agent.ChatCompactionAndExport.shouldAutoCompact(conv, limit)) return null
+        val result = com.minetallest.openmi.agent.ChatCompactionAndExport.compactForContext(
+            messages = conv.messages,
+            contextLimit = limit,
+            lastPromptTokens = conv.lastPromptTokens,
+            lastPromptChars = conv.lastPromptChars,
             autoCompacted = true,
         )
-        return result.takeIf { it.messagesAfter < it.messagesBefore }
+        return result.takeIf { it.changed }
     }
 
     private fun announceAutoCompact(result: com.minetallest.openmi.agent.CompactConversationResult) {
-        val summarized = result.newMessages.firstOrNull()?.compactedMessageCount
-            ?.takeIf { it > 0 }
-            ?: (result.messagesBefore - result.messagesAfter).coerceAtLeast(1)
+        val summarized = result.summarizedMessages.takeIf { it > 0 }
+            ?: result.newMessages.firstOrNull()?.compactedMessageCount?.takeIf { it > 0 }
+            ?: 0
         val saved = result.estimatedTokensSaved
         val msg = buildString {
-            append("Context auto-compacted · $summarized messages summarized")
+            if (summarized > 0) {
+                append("Context auto-compacted · $summarized messages summarized")
+            } else if (result.prunedToolOutputs > 0) {
+                append("Context auto-compacted · ${result.prunedToolOutputs} old tool output(s) pruned")
+            } else {
+                append("Context auto-compacted")
+            }
             if (saved > 0) append(" · ~${formatTokens(saved.toLong())} tokens saved")
         }
         autoCompactNotice = msg
@@ -1781,10 +1790,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         store.updateConversations(persist = true) { list ->
             list.map { conv ->
                 if (conv.id != convId) conv else {
-                    val compacted = maybeAutoCompact(conv.messages)
+                    val compacted = maybeAutoCompact(conv)
                     if (compacted != null) {
                         result = compacted
-                        conv.copy(messages = compacted.newMessages, updatedAtMs = System.currentTimeMillis())
+                        conv.copy(
+                            messages = compacted.newMessages,
+                            lastPromptTokens = null,
+                            lastCompletionTokens = null,
+                            lastPromptChars = null,
+                            updatedAtMs = System.currentTimeMillis(),
+                        )
                     } else conv
                 }
             }
@@ -1796,20 +1811,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun compactActiveConversation(focus: String? = null) {
         val conv = activeConversation()
-        val result = com.minetallest.openmi.agent.ChatCompactionAndExport.compact(
+        val result = com.minetallest.openmi.agent.ChatCompactionAndExport.compactForContext(
             messages = conv.messages,
-            keepRecent = 4,
+            contextLimit = activeModelInfo()?.contextWindow,
+            lastPromptTokens = conv.lastPromptTokens,
+            lastPromptChars = conv.lastPromptChars,
             focus = focus,
+            autoCompacted = false,
+            force = true,
+            forceStage2 = true,
         )
-        if (result.messagesBefore == result.messagesAfter) {
+        if (!result.changed) {
             showToast("Chat is already short; nothing to compact.")
             return
         }
         store.updateConversations(persist = true) { list ->
-            list.map { if (it.id == conv.id) it.copy(messages = result.newMessages) else it }
+            list.map {
+                if (it.id == conv.id) {
+                    it.copy(
+                        messages = result.newMessages,
+                        lastPromptTokens = null,
+                        lastCompletionTokens = null,
+                        lastPromptChars = null,
+                    )
+                } else it
+            }
         }
         showToast(
-            "Compacted ${result.messagesBefore} → ${result.messagesAfter} messages (~${result.estimatedTokensSaved} tokens saved).",
+            "Compacted ${result.messagesBefore} → ${result.messagesAfter} active messages (~${result.estimatedTokensSaved} tokens saved).",
         )
     }
 
@@ -2021,10 +2050,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         var autoCompactedMessages: com.minetallest.openmi.agent.CompactConversationResult? = null
         updateConversation(convId, persist = true) { c ->
             val withUser = c.copy(title = newTitle, messages = c.messages + userMsg)
-            val compacted = maybeAutoCompact(withUser.messages)
+            val compacted = maybeAutoCompact(withUser)
             if (compacted != null) {
                 autoCompactedMessages = compacted
-                withUser.copy(messages = compacted.newMessages)
+                withUser.copy(
+                    messages = compacted.newMessages,
+                    lastPromptTokens = null,
+                    lastCompletionTokens = null,
+                    lastPromptChars = null,
+                )
             } else {
                 withUser
             }
@@ -2035,6 +2069,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val modelId = settings.value.selectedModel.ifBlank { "openmi-default" }
         val reasoningEffort = normalizeReasoningEffort(settings.value.reasoningEffort)
         val supportsVision = isActiveModelVisionCapable()
+        val modelContextLimit = activeModelInfo()?.contextWindow
         val maxImagesInHistory = if (credits.isPaid || credits.isUltra || activeModelInfo()?.isByok == true) 10 else 5
 
         isAgentRunning = true
@@ -2046,11 +2081,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             supportsVision = supportsVision,
             maxImagesInHistory = maxImagesInHistory,
             swarmMode = effectiveSwarm,
+            modelContextLimit = modelContextLimit,
         )
         return true
     }
 
     private fun applyTurnUsage(done: ChatStreamEvent.Done) {
+        if (done.promptTokens != null && done.requestPromptChars != null) {
+            val convId = activeConversationId.ifBlank { activeConversation().id }
+            if (convId.isNotBlank()) {
+                store.updateConversations(persist = true) { list ->
+                    list.map { conv ->
+                        if (conv.id != convId) conv else conv.copy(
+                            lastPromptTokens = done.promptTokens,
+                            lastCompletionTokens = done.completionTokens ?: conv.lastCompletionTokens,
+                            lastPromptChars = done.requestPromptChars,
+                        )
+                    }
+                }
+            }
+        }
         val hasServerBalance = done.passQuotaRemaining != null || done.quotaWallet != null || done.debtUnits != null
         if (hasServerBalance) {
             credits = credits.copy(

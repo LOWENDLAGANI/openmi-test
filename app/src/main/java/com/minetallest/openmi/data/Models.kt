@@ -504,6 +504,8 @@ sealed interface ChatStreamEvent {
         val debtUnits: Long? = null,
         val promptTokens: Int? = null,
         val completionTokens: Int? = null,
+        /** Active conversation chars present when the request that produced this usage was sent. */
+        val requestPromptChars: Int? = null,
     ) : ChatStreamEvent
     data class Error(val code: String, val message: String) : ChatStreamEvent
 }

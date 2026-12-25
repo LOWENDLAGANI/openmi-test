@@ -385,6 +385,7 @@ class OpenmiAgentController(
         supportsVision: Boolean,
         maxImagesInHistory: Int,
         swarmMode: Boolean = false,
+        modelContextLimit: Int? = null,
     ) {
         if (_isRunning.value) return
         ensureForegroundService()
@@ -407,6 +408,7 @@ class OpenmiAgentController(
                     supportsVision = supportsVision,
                     maxImagesInHistory = maxImagesInHistory,
                     swarmMode = swarmMode,
+                    modelContextLimit = modelContextLimit,
                 )
             } catch (e: CancellationException) {
                 wasCancelled = true
@@ -469,6 +471,7 @@ class OpenmiAgentController(
         supportsVision: Boolean,
         maxImagesInHistory: Int,
         swarmMode: Boolean = false,
+        modelContextLimit: Int? = null,
     ): String? {
         val currentConv = store.conversations.value.firstOrNull { it.id == convId } ?: return null
         val browserEnabled = store.settings.value.browserEnabled
@@ -496,21 +499,8 @@ class OpenmiAgentController(
             put("role", "system")
             put("content", sysPrompt)
         }
-        val allMsgs = currentConv.messages
-        val initialUserIdx = allMsgs.indexOfFirst { it.role == "user" }
-        val tailCount = 30
-        val selectedMsgs = if (allMsgs.size <= tailCount) {
-            allMsgs
-        } else {
-            val tailStart = allMsgs.size - tailCount
-            val tail = allMsgs.subList(tailStart, allMsgs.size)
-            if (initialUserIdx in 0 until tailStart) {
-                listOf(allMsgs[initialUserIdx]) + tail
-            } else {
-                tail
-            }
-        }
-        val omittedCount = (allMsgs.size - selectedMsgs.size).coerceAtLeast(0)
+        // Archived/pre-compaction messages stay in the UI scrollback but are never sent to the model.
+        val selectedMsgs = currentConv.messages.filterNot { it.compacted }
 
         // Prioritize keeping full base64 images on the newest user messages within the plan image cap
         val imageEnabledMsgIds = mutableSetOf<String>()
@@ -532,19 +522,7 @@ class OpenmiAgentController(
         }
         val recentToolMsgIndices = assistantIndicesWithTools.takeLast(4).toSet()
 
-        val preservedInitial = initialUserIdx in 0 until (allMsgs.size - tailCount)
         selectedMsgs.forEachIndexed { idx, msg ->
-            if (idx == 1 && omittedCount > 0) {
-                val note = if (preservedInitial) {
-                    "[Note: $omittedCount intermediate earlier messages omitted; the original user task prompt above and latest $tailCount messages below are preserved.]"
-                } else {
-                    "[Note: $omittedCount earlier messages omitted; the latest $tailCount messages below are preserved.]"
-                }
-                wireMessages += buildJsonObject {
-                    put("role", "system")
-                    put("content", note)
-                }
-            }
             if (msg.role == "user") {
                 val wireMsg = ChatAttachmentStore.buildWireUserMessage(
                     msg = msg,
@@ -609,8 +587,45 @@ class OpenmiAgentController(
             READ_ONLY_PARALLEL_TOOLS + setOf("spawn_agent")
         }
 
+        var lastRequestPromptChars: Int? = null
+        val llmSummarizer: suspend (List<JsonObject>) -> String? = { older ->
+            val transcript = ChatCompactionAndExport.formatWireForSummary(older)
+            val summaryMessages = listOf(
+                buildJsonObject {
+                    put("role", "system")
+                    put("content", "You are a precise coding-agent handoff summarizer. Output only the requested Markdown checkpoint.")
+                },
+                buildJsonObject {
+                    put("role", "user")
+                    put("content", ChatCompactionAndExport.buildSummaryPrompt(transcript))
+                },
+            )
+            val out = StringBuilder()
+            var summaryError: String? = null
+            runCatching {
+                api.streamChat(
+                    accessToken = validAccessToken(),
+                    model = modelId,
+                    messages = summaryMessages,
+                    reasoningEffort = "auto",
+                    allowedTools = emptyList(),
+                    extraTools = emptyList(),
+                    onEvent = { ev ->
+                        when (ev) {
+                            is ChatStreamEvent.TextDelta -> out.append(ev.text)
+                            is ChatStreamEvent.Error -> summaryError = ev.message
+                            else -> Unit
+                        }
+                    },
+                )
+            }.onFailure { if (it is CancellationException) throw it else summaryError = it.message }
+            if (summaryError != null) null else out.toString().trim().takeIf { it.isNotEmpty() }
+        }
         val runner = OpenmiAgentRunner(
             stream = { msgs, allowed, onEvent ->
+                lastRequestPromptChars = ChatCompactionAndExport.activeChars(
+                    store.conversations.value.firstOrNull { it.id == convId }?.messages.orEmpty(),
+                )
                 api.streamChat(
                     accessToken = validAccessToken(),
                     model = modelId,
@@ -702,6 +717,7 @@ class OpenmiAgentController(
             parallelTools = parallelSet,
             maxParallel = if (swarmMode) SwarmSpec.MAX_PARALLEL_WORKERS else SubAgents.MAX_PARALLEL,
             activeTodosProvider = { formatActiveTodosForPrompt() },
+            summarizeHistory = llmSummarizer,
         )
         val liveBufs = mutableMapOf<String, StringBuilder>()
         val hooks = object : AgentHooks {
@@ -811,13 +827,41 @@ class OpenmiAgentController(
             }
 
             override fun onTurnUsage(done: ChatStreamEvent.Done) {
-                _turnUsageEvents.tryEmit(done)
+                _turnUsageEvents.tryEmit(done.copy(requestPromptChars = lastRequestPromptChars))
             }
 
             override fun onContextTrimmed() {
                 updateAssistantMessage(convId, assistantMsgId, persist = false) { m ->
                     if (m.contextNote.isNotBlank()) m
                     else m.copy(contextNote = "Context auto-compacted · older tool outputs trimmed")
+                }
+            }
+
+            override fun onContextCompacted(summary: String, summarizedMessages: Int, prunedToolOutputs: Int) {
+                store.updateConversations(persist = true) { list ->
+                    list.map { conv ->
+                        if (conv.id != convId) conv else {
+                            val res = ChatCompactionAndExport.compactForContext(
+                                messages = conv.messages,
+                                contextLimit = modelContextLimit,
+                                summaryOverride = summary,
+                                autoCompacted = true,
+                                force = true,
+                                forceStage2 = true,
+                            )
+                            conv.copy(
+                                messages = if (res.changed) res.newMessages else conv.messages,
+                                lastPromptTokens = null,
+                                lastCompletionTokens = null,
+                                lastPromptChars = null,
+                                updatedAtMs = System.currentTimeMillis(),
+                            )
+                        }
+                    }
+                }
+                updateAssistantMessage(convId, assistantMsgId, persist = false) { m ->
+                    if (m.contextNote.isNotBlank()) m
+                    else m.copy(contextNote = "Context auto-compacted · checkpoint saved")
                 }
             }
         }
@@ -829,6 +873,9 @@ class OpenmiAgentController(
                 allowedTools = if (isPlanMode) SafetyPolicy.READ_ONLY_TOOLS.toList() else null,
                 toolResultCap = 16_000,
                 maxHistoryChars = 220_000,
+                modelContextLimit = modelContextLimit,
+                initialPromptTokens = currentConv.lastPromptTokens,
+                initialPromptChars = currentConv.lastPromptChars,
             )
             val result = runner.run(wireMessages, mainCfg, hooks)
             result.error?.let { err ->
