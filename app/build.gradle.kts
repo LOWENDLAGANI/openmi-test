@@ -19,7 +19,7 @@ fun prop(key: String, default: String): String =
         ?: localProps?.getProperty(key)?.takeIf { it.isNotBlank() }
         ?: default
 
-val appVersionName = prop("OPENMI_VERSION_NAME", "2.0.0")
+val appVersionName = prop("OPENMI_VERSION_NAME", "2.0.1")
 // Permanent 10-ASCII-character applicationId matching `com.termux` (10 bytes)
 // so `/data/data/com.termux` can be patched in-place to `/data/data/app.openmi`
 // without shifting byte offsets in compiled binaries.
