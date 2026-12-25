@@ -41,6 +41,7 @@ class OpenmiPaths(context: Context) {
     val shFile: File = File(binDir, "sh")
     val loginFile: File = File(binDir, "login")
     val devPackMarkerFile: File = File(prefixDir, ".openmi_dev_pack_installed")
+    val devPackStateFile: File = File(prefixDir, ".openmi_dev_pack_state.json")
 
     /**
      * Resolves Termux's `libtermux-exec` preload library so upstream shebangs like
@@ -85,7 +86,11 @@ class OpenmiPaths(context: Context) {
                 }
             )
 
-    /** True when both native Termux and the required AI Dev Pack are installed and ready. */
+    /** True when the core native Termux Linux prefix is ready to enter the app. */
+    val isCoreLinuxSetupReady: Boolean
+        get() = isNativeTermuxInstalled
+
+    /** True when both native Termux and the AI Dev Pack are installed/settled. */
     val isFullLinuxSetupReady: Boolean
         get() = isNativeTermuxInstalled && isAiDevPackInstalled
 

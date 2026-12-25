@@ -21,6 +21,7 @@ import com.minetallest.openmi.agent.PendingCommandApproval
 import com.minetallest.openmi.agent.PendingUserQuestion
 import com.minetallest.openmi.data.*
 import com.minetallest.openmi.termux.BootstrapState
+import com.minetallest.openmi.termux.DevPackState
 import com.minetallest.openmi.termux.OpenmiTerminalService
 import com.minetallest.openmi.update.AppReleaseInfo
 import com.minetallest.openmi.update.UpdateState
@@ -90,6 +91,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val session: StateFlow<AuthSession> = store.session
     val conversations: StateFlow<List<ChatConversation>> = store.conversations
     val bootstrapState: StateFlow<BootstrapState> = bootstrap.state
+    val devPackState: StateFlow<DevPackState> = bootstrap.devPackState
     val adminPassphrase: StateFlow<String> = store.adminPassphrase
     val updateState: StateFlow<UpdateState> = updater.state
 
@@ -283,6 +285,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         bootstrap.checkStatus()
+        bootstrap.resumeBackgroundDevPackIfNeeded()
         if (settings.value.activeWorkspacePath.isBlank()) {
             store.updateSettings { it.copy(activeWorkspacePath = paths.projectsDir.absolutePath) }
         }
@@ -591,19 +594,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = bootstrap.installBootstrap(
                 customUrl = customUrl,
-                installDevPack = true,
+                installDevPack = installDevPack,
                 shellEngine = shellEngine,
             )
             res.onSuccess {
                 store.updateSettings {
                     it.copy(
-                        linuxSetupCompleted = paths.isFullLinuxSetupReady,
+                        linuxSetupCompleted = paths.isNativeTermuxInstalled,
                         installedLinuxDistro = "termux",
                     )
                 }
-                showLinuxSetup = !paths.isFullLinuxSetupReady
+                showLinuxSetup = !paths.isNativeTermuxInstalled
                 haptic(H.SUCCESS)
-                showToast("Native Termux Linux & AI Dev Pack are ready")
+                val toastMsg = if (bootstrap.devPackState.value is DevPackState.Complete) {
+                    "Native Termux Linux & AI Dev Pack are ready"
+                } else {
+                    "Termux core ready! Installing AI Dev Pack in background…"
+                }
+                showToast(toastMsg)
                 _terminalService.value?.let { svc ->
                     svc.closeAllSessions()
                     svc.createSession(cwd = activeWorkspaceDir(ensureExists = true).absolutePath)
@@ -613,6 +621,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showErrorToast(err.message ?: "Termux setup failed", "Termux setup")
             }
         }
+    }
+
+    fun retryAiDevPack(includeIgnored: Boolean = true) {
+        if (!paths.isNativeTermuxInstalled) {
+            openLinuxSetup()
+            return
+        }
+        bootstrap.startBackgroundDevPackInstall(forceRetryIgnored = includeIgnored)
+        showToast("Installing AI Dev Pack in background…")
     }
 
     fun dismissBootstrapWarning() {
@@ -1454,6 +1471,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onAppForegrounded() {
         agentController.onAppForegrounded()
+        bootstrap.resumeBackgroundDevPackIfNeeded()
         val id = agentController.activeConversationId.value
         if (id.isNotBlank()) activeConversationId = id
         if (agentController.consumePendingAccountRefresh() && session.value.isSignedIn) {

@@ -50,6 +50,8 @@ class OpenmiTerminalService : Service() {
     private var agentNeedsApproval: Boolean = false
     private var agentNeedsAnswer: Boolean = false
     private var agentConversationId: String? = null
+    private var devPackInstalling: Boolean = false
+    private var devPackStatusText: String = ""
 
     private val _sessions = MutableStateFlow<List<TerminalSession>>(emptyList())
     val sessions: StateFlow<List<TerminalSession>> = _sessions.asStateFlow()
@@ -125,6 +127,13 @@ class OpenmiTerminalService : Service() {
             agentNeedsApproval = app.agentController.pendingCommandApproval.value != null
             agentNeedsAnswer = app.agentController.pendingUserQuestion.value != null
             agentConversationId = app.agentController.runningConversationId.value
+            val initialDevPack = app.bootstrapManager.devPackState.value
+            devPackInstalling = initialDevPack is DevPackState.Installing
+            devPackStatusText = if (initialDevPack is DevPackState.Installing) {
+                "Installing AI Dev Pack (${initialDevPack.completedCount}/${initialDevPack.totalCount})"
+            } else {
+                ""
+            }
         }
         val notification = buildNotification(0)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -149,6 +158,19 @@ class OpenmiTerminalService : Service() {
                     agentNeedsApproval = st.needsApproval
                     agentNeedsAnswer = st.needsAnswer
                     agentConversationId = st.convId
+                    syncWakeLock()
+                    updateNotification()
+                }
+            }
+            serviceScope.launch {
+                app.bootstrapManager.devPackState.collect { st ->
+                    devPackInstalling = st is DevPackState.Installing
+                    devPackStatusText = if (st is DevPackState.Installing) {
+                        val pkgSuffix = st.currentPackage?.let { " · $it" }.orEmpty()
+                        "Installing AI Dev Pack (${st.completedCount}/${st.totalCount})$pkgSuffix"
+                    } else {
+                        ""
+                    }
                     syncWakeLock()
                     updateNotification()
                 }
@@ -255,7 +277,7 @@ class OpenmiTerminalService : Service() {
     }
 
     private fun syncWakeLock() {
-        if (userKeepAwake || agentRunning) acquireWakeLock() else releaseWakeLock()
+        if (userKeepAwake || agentRunning || devPackInstalling) acquireWakeLock() else releaseWakeLock()
     }
 
     private fun acquireWakeLock() {
@@ -331,6 +353,7 @@ class OpenmiTerminalService : Service() {
                 val status = agentStatusText.ifBlank { "Working in background…" }
                 if (sessionCount > 0) "$status · $shellText" else status
             }
+            devPackInstalling -> devPackStatusText.ifBlank { "Installing AI Dev Pack in background…" }
             else -> shellText
         }
         builder

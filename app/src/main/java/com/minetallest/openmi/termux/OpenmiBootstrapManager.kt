@@ -3,11 +3,21 @@ package com.minetallest.openmi.termux
 import android.content.Context
 import android.system.Os
 import com.minetallest.openmi.BuildConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -35,9 +45,54 @@ sealed interface BootstrapState {
     data class Error(val message: String) : BootstrapState
 }
 
+data class DevPackPackage(
+    val pkgName: String,
+    val binaries: List<String>,
+)
+
+@Serializable
+data class PersistedDevPackState(
+    val installed: Set<String> = emptySet(),
+    val failureCounts: Map<String, Int> = emptyMap(),
+    val ignored: Set<String> = emptySet(),
+    val updatedAtMs: Long = 0L,
+)
+
+sealed interface DevPackState {
+    data object Idle : DevPackState
+    data class Installing(
+        val currentPackage: String?,
+        val completedCount: Int,
+        val totalCount: Int,
+        val installedPackages: Set<String>,
+        val ignoredPackages: Set<String>,
+        val statusMessage: String,
+    ) : DevPackState
+    data class Complete(
+        val installedPackages: Set<String>,
+        val ignoredPackages: Set<String>,
+    ) : DevPackState
+    data class Paused(
+        val installedPackages: Set<String>,
+        val pendingPackages: List<String>,
+        val ignoredPackages: Set<String>,
+        val reason: String,
+    ) : DevPackState
+}
+
+data class DevPackQueueOutcome(
+    val finalState: PersistedDevPackState,
+    val completed: Boolean,
+    val pauseReason: String? = null,
+)
+
 /**
  * Downloads, verifies, extracts, and configures Openmi's native Termux Linux bootstrap
  * (`files/usr`) in-place under `TERMUX_PREFIX_APP_ID` (`app.openmi`) with zero PRoot overhead.
+ *
+ * Core Termux setup completes first on the setup screen so users can enter the app right away,
+ * while the AI Dev Pack installs package-by-package in the background (resuming unfinished
+ * packages on future launches and ignoring individual packages that repeatedly fail).
  */
 class OpenmiBootstrapManager(
     private val context: Context,
@@ -49,8 +104,17 @@ class OpenmiBootstrapManager(
         .followRedirects(true)
         .build()
 
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val devPackShellEngine = OpenmiShellEngine(paths)
+    private val devPackLock = Any()
+    @Volatile
+    private var devPackJob: Job? = null
+
     private val _state = MutableStateFlow<BootstrapState>(BootstrapState.Checking)
     val state: StateFlow<BootstrapState> = _state.asStateFlow()
+
+    private val _devPackState = MutableStateFlow<DevPackState>(DevPackState.Idle)
+    val devPackState: StateFlow<DevPackState> = _devPackState.asStateFlow()
 
     fun checkStatus(): BootstrapState {
         paths.ensureBaseDirs()
@@ -62,8 +126,13 @@ class OpenmiBootstrapManager(
             }
             runCatching { repairRuntimeConfiguration(paths.prefixDir) }
         }
-        val next = if (paths.isFullLinuxSetupReady) BootstrapState.Ready else BootstrapState.NotInstalled
+        val next = if (paths.isNativeTermuxInstalled) BootstrapState.Ready else BootstrapState.NotInstalled
         _state.value = next
+        if (!paths.isNativeTermuxInstalled) {
+            _devPackState.value = DevPackState.Idle
+        } else if (devPackJob?.isActive != true) {
+            refreshDevPackStateSnapshot()
+        }
         return next
     }
 
@@ -83,12 +152,15 @@ class OpenmiBootstrapManager(
     /**
      * Downloads the architecture-matching Termux bootstrap zip from the configured GitHub release
      * (or [customUrl]), verifies its SHA-256 checksum when available, extracts and patches it into
-     * `files/usr`, runs second-stage bootstrap, and installs the required AI Dev Pack via `pkg`.
+     * `files/usr`, and runs second-stage bootstrap so core Linux is ready right away.
+     *
+     * When [installDevPack] is true, the AI Dev Pack starts installing package-by-package in the
+     * background immediately after core setup completes so users can start using the app right away.
      */
     suspend fun installBootstrap(
         customUrl: String? = null,
         installDevPack: Boolean = true,
-        shellEngine: OpenmiShellEngine? = null,
+        @Suppress("UNUSED_PARAMETER") shellEngine: OpenmiShellEngine? = null,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             paths.ensureBaseDirs()
@@ -97,6 +169,7 @@ class OpenmiBootstrapManager(
 
             val needsBaseInstall = trimmedCustom != null || !paths.isNativeTermuxInstalled
             if (needsBaseInstall) {
+                cancelBackgroundDevPackInstall()
                 _state.value = BootstrapState.Downloading(0f, "Resolving Termux bootstrap ($arch)…")
                 val resolved = if (trimmedCustom != null) {
                     ResolvedBootstrapArchive(
@@ -128,29 +201,12 @@ class OpenmiBootstrapManager(
             _state.value = BootstrapState.Configuring("Running Termux second-stage setup…")
             runBootstrapSecondStageIfNeeded()
 
-            if (installDevPack) {
-                val engine = shellEngine ?: OpenmiShellEngine(paths)
-                _state.value = BootstrapState.Configuring("Installing required AI Dev Pack (git, curl, jq, python, node, ripgrep)…")
-                val res = engine.runCommand(
-                    command = TERMUX_DEV_PACK_COMMAND,
-                    cwd = paths.projectsDir,
-                    timeoutMs = 600_000L,
-                    onOutputChunk = { chunk ->
-                        val lastLine = chunk.lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() }
-                        if (!lastLine.isNullOrBlank()) {
-                            _state.value = BootstrapState.Configuring(lastLine.take(96))
-                        }
-                    },
-                )
-                if (res.exitCode != 0) {
-                    val tail = res.output.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList().takeLast(3).joinToString(" | ")
-                    val detail = if (tail.isNotBlank()) ": $tail" else ""
-                    throw IllegalStateException("AI Dev Pack installation failed (exit ${res.exitCode})$detail")
-                }
-                writeDevPackMarker()
-            }
-
             _state.value = BootstrapState.Ready
+            if (installDevPack) {
+                startBackgroundDevPackInstall(forceRetryIgnored = false)
+            } else {
+                refreshDevPackStateSnapshot()
+            }
         }.onFailure { err ->
             _state.value = BootstrapState.Error(err.message ?: "Failed to install Termux bootstrap")
         }
@@ -167,37 +223,135 @@ class OpenmiBootstrapManager(
             if (!bootstrapZip.isFile) {
                 throw IllegalArgumentException("Termux bootstrap zip not found: ${bootstrapZip.absolutePath}")
             }
+            cancelBackgroundDevPackInstall()
             extractAndPatchTermuxZip(bootstrapZip)
             runBootstrapSecondStageIfNeeded()
-            _state.value = if (paths.isFullLinuxSetupReady) BootstrapState.Ready else BootstrapState.NotInstalled
+            _state.value = if (paths.isNativeTermuxInstalled) BootstrapState.Ready else BootstrapState.NotInstalled
+            if (paths.isNativeTermuxInstalled) {
+                startBackgroundDevPackInstall(forceRetryIgnored = false)
+            }
         }.onFailure { err ->
             _state.value = BootstrapState.Error(err.message ?: "Failed to install Termux bootstrap")
         }
     }
 
-    suspend fun installAiDevPack(shellEngine: OpenmiShellEngine): Result<Unit> = withContext(Dispatchers.IO) {
+    /**
+     * Resumes installing any AI Dev Pack packages that weren't finished yet (for example if the
+     * user closed the app early or was temporarily offline). No-ops immediately when all packages
+     * are already installed or settled.
+     */
+    fun resumeBackgroundDevPackIfNeeded() {
+        if (!paths.isNativeTermuxInstalled) return
+        startBackgroundDevPackInstall(forceRetryIgnored = false)
+    }
+
+    /**
+     * Starts (or resumes) background installation of the AI Dev Pack package-by-package.
+     * Safe to call repeatedly; concurrent calls are deduplicated unless [forceRetryIgnored] is true.
+     */
+    fun startBackgroundDevPackInstall(forceRetryIgnored: Boolean = false) {
+        if (!paths.isNativeTermuxInstalled) return
+        synchronized(devPackLock) {
+            if (devPackJob?.isActive == true) {
+                if (!forceRetryIgnored) return
+                devPackJob?.cancel()
+                devPackShellEngine.cancelActiveCommand()
+            }
+
+            if (forceRetryIgnored) {
+                val cleared = readPersistedDevPackState().copy(
+                    failureCounts = emptyMap(),
+                    ignored = emptySet(),
+                    updatedAtMs = System.currentTimeMillis(),
+                )
+                writePersistedDevPackState(cleared)
+                runCatching { paths.devPackMarkerFile.delete() }
+            }
+
+            val currentPersisted = readPersistedDevPackState()
+            val resolved = resolveInitialDevPackState(
+                packages = AI_DEV_PACK_PACKAGES,
+                initialState = currentPersisted,
+                binDir = paths.binDir,
+                hasLegacyMarker = paths.devPackMarkerFile.isFile,
+            )
+            if (resolved.pending.isEmpty()) {
+                if (resolved.state != currentPersisted) {
+                    writePersistedDevPackState(resolved.state)
+                }
+                writeDevPackMarker()
+                _devPackState.value = DevPackState.Complete(
+                    installedPackages = resolved.state.installed,
+                    ignoredPackages = resolved.state.ignored,
+                )
+                return
+            }
+
+            devPackJob = backgroundScope.launch {
+                try {
+                    runCatching { repairRuntimeConfiguration(paths.prefixDir) }
+                    runBootstrapSecondStageIfNeeded()
+                    val outcome = runDevPackQueue(
+                        packages = AI_DEV_PACK_PACKAGES,
+                        initialState = readPersistedDevPackState(),
+                        binDir = paths.binDir,
+                        hasLegacyMarker = paths.devPackMarkerFile.isFile,
+                        hasCachedAptLists = { hasAptPackageLists(paths.prefixDir) },
+                        runShell = { command, timeoutMs, onOutput ->
+                            devPackShellEngine.runCommand(
+                                command = command,
+                                cwd = paths.projectsDir,
+                                timeoutMs = timeoutMs,
+                                onOutputChunk = onOutput,
+                            )
+                        },
+                        onStatePersisted = { updated ->
+                            writePersistedDevPackState(updated)
+                        },
+                        onProgress = { progress ->
+                            _devPackState.value = progress
+                        },
+                    )
+                    if (outcome.completed) {
+                        writeDevPackMarker()
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    val snapshot = readPersistedDevPackState()
+                    val pending = AI_DEV_PACK_PACKAGES
+                        .map { it.pkgName }
+                        .filter { it !in snapshot.installed && it !in snapshot.ignored }
+                    _devPackState.value = if (pending.isEmpty()) {
+                        writeDevPackMarker()
+                        DevPackState.Complete(snapshot.installed, snapshot.ignored)
+                    } else {
+                        DevPackState.Paused(
+                            installedPackages = snapshot.installed,
+                            pendingPackages = pending,
+                            ignoredPackages = snapshot.ignored,
+                            reason = err.message ?: "Paused — will retry unfinished packages automatically",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelBackgroundDevPackInstall() {
+        synchronized(devPackLock) {
+            devPackJob?.cancel()
+            devPackJob = null
+            devPackShellEngine.cancelActiveCommand()
+        }
+    }
+
+    suspend fun installAiDevPack(@Suppress("UNUSED_PARAMETER") shellEngine: OpenmiShellEngine): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             if (!paths.isNativeTermuxInstalled) {
                 throw IllegalStateException("Install Termux first before installing AI dev tools.")
             }
-            repairRuntimeConfiguration(paths.prefixDir)
-            runBootstrapSecondStageIfNeeded()
-            _state.value = BootstrapState.Configuring("Installing required AI Dev Pack via pkg…")
-            val res = shellEngine.runCommand(
-                command = TERMUX_DEV_PACK_COMMAND,
-                cwd = paths.projectsDir,
-                timeoutMs = 600_000L,
-                onOutputChunk = { chunk ->
-                    val lastLine = chunk.lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() }
-                    if (!lastLine.isNullOrBlank()) {
-                        _state.value = BootstrapState.Configuring(lastLine.take(96))
-                    }
-                },
-            )
-            if (res.exitCode != 0) {
-                throw IllegalStateException("Package install exited with code ${res.exitCode}")
-            }
-            writeDevPackMarker()
+            startBackgroundDevPackInstall(forceRetryIgnored = true)
             _state.value = BootstrapState.Ready
         }.onFailure { err ->
             val msg = err.message ?: "Failed to install AI dev tools"
@@ -206,13 +360,58 @@ class OpenmiBootstrapManager(
     }
 
     suspend fun resetBootstrap(): Unit = withContext(Dispatchers.IO) {
+        cancelBackgroundDevPackInstall()
         paths.stagingPrefixDir.deleteRecursively()
         paths.prefixDir.deleteRecursively()
         // Clean up any legacy PRoot rootfs dirs left over from older app versions
         File(paths.filesDir, "rootfs").deleteRecursively()
         File(paths.filesDir, "rootfs-staging").deleteRecursively()
         paths.ensureBaseDirs()
+        _devPackState.value = DevPackState.Idle
         _state.value = BootstrapState.NotInstalled
+    }
+
+    private fun refreshDevPackStateSnapshot() {
+        if (!paths.isNativeTermuxInstalled) {
+            _devPackState.value = DevPackState.Idle
+            return
+        }
+        val persisted = readPersistedDevPackState()
+        val resolved = resolveInitialDevPackState(
+            packages = AI_DEV_PACK_PACKAGES,
+            initialState = persisted,
+            binDir = paths.binDir,
+            hasLegacyMarker = paths.devPackMarkerFile.isFile,
+        )
+        _devPackState.value = if (resolved.pending.isEmpty()) {
+            DevPackState.Complete(
+                installedPackages = resolved.state.installed,
+                ignoredPackages = resolved.state.ignored,
+            )
+        } else {
+            DevPackState.Idle
+        }
+    }
+
+    private fun readPersistedDevPackState(): PersistedDevPackState {
+        val file = paths.devPackStateFile
+        if (!file.isFile) return PersistedDevPackState()
+        return runCatching {
+            devPackJson.decodeFromString(PersistedDevPackState.serializer(), file.readText())
+        }.getOrDefault(PersistedDevPackState())
+    }
+
+    private fun writePersistedDevPackState(state: PersistedDevPackState) {
+        runCatching {
+            val file = paths.devPackStateFile
+            file.parentFile?.mkdirs()
+            val tmpFile = File(file.parentFile, "${file.name}.tmp")
+            tmpFile.writeText(devPackJson.encodeToString(state))
+            if (!tmpFile.renameTo(file)) {
+                file.writeText(devPackJson.encodeToString(state))
+                tmpFile.delete()
+            }
+        }
     }
 
     private data class ResolvedBootstrapArchive(
@@ -580,15 +779,367 @@ class OpenmiBootstrapManager(
         const val MAX_BOOTSTRAP_DOWNLOAD_BYTES: Long = 250L * 1024L * 1024L
         const val MAX_BOOTSTRAP_EXTRACTED_BYTES: Long = 1024L * 1024L * 1024L
         const val MAX_ARCHIVE_ENTRIES: Int = 100_000
+        const val MAX_DEV_PACK_PACKAGE_FAILURES: Int = 3
         private const val EXEC_PERMS_MARKER = ".openmi_exec_perms_v1"
         const val SECOND_STAGE_SCRIPT_REL = "etc/termux/bootstrap/termux-bootstrap-second-stage.sh"
         const val SECOND_STAGE_LOCK_REL = "etc/termux/bootstrap/termux-bootstrap-second-stage.sh.lock"
+
+        private val devPackJson = Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+        }
+
+        val AI_DEV_PACK_PACKAGES: List<DevPackPackage> = listOf(
+            DevPackPackage("git", listOf("git")),
+            DevPackPackage("curl", listOf("curl")),
+            DevPackPackage("jq", listOf("jq")),
+            DevPackPackage("python", listOf("python", "python3")),
+            DevPackPackage("nodejs", listOf("node")),
+            DevPackPackage("ripgrep", listOf("rg")),
+            DevPackPackage("zip", listOf("zip")),
+            DevPackPackage("unzip", listOf("unzip")),
+            DevPackPackage("openssh", listOf("ssh")),
+            DevPackPackage("nano", listOf("nano")),
+        )
+
+        const val TERMUX_DPKG_REPAIR_COMMAND: String =
+            "export DEBIAN_FRONTEND=noninteractive && (dpkg --configure -a || true) && " +
+                "(apt-get -f install -y -o DPkg::Lock::Timeout=60 -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" || true)"
+
+        const val TERMUX_APT_UPDATE_COMMAND: String =
+            "export DEBIAN_FRONTEND=noninteractive && (pkg update -y || apt-get update -y)"
 
         const val TERMUX_DEV_PACK_COMMAND: String =
             "export DEBIAN_FRONTEND=noninteractive && (dpkg --configure -a || true) && " +
                 "pkg update -y && " +
                 "apt-get install -y -o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" " +
                 "git curl jq python nodejs ripgrep zip unzip openssh nano"
+
+        fun buildDpkgQueryCommand(packageNames: List<String>): String =
+            "dpkg-query -W -f='\${Package}\\t\${Status}\\n' ${packageNames.joinToString(" ")} 2>/dev/null || true"
+
+        fun buildSinglePackageInstallCommand(pkgName: String): String =
+            "export DEBIAN_FRONTEND=noninteractive && " +
+                "apt-get install -y -o DPkg::Lock::Timeout=60 " +
+                "-o Dpkg::Options::=\"--force-confdef\" -o Dpkg::Options::=\"--force-confold\" $pkgName"
+
+        internal data class ResolvedDevPack(
+            val state: PersistedDevPackState,
+            val pending: List<String>,
+        )
+
+        internal fun isPackageBinaryPresent(binDir: File, pkg: DevPackPackage): Boolean =
+            pkg.binaries.any { bin ->
+                val f = File(binDir, bin)
+                f.exists() && f.canExecute()
+            }
+
+        internal fun resolveInitialDevPackState(
+            packages: List<DevPackPackage> = AI_DEV_PACK_PACKAGES,
+            initialState: PersistedDevPackState,
+            binDir: File,
+            hasLegacyMarker: Boolean,
+            maxFailuresPerPackage: Int = MAX_DEV_PACK_PACKAGE_FAILURES,
+        ): ResolvedDevPack {
+            val validNames = packages.map { it.pkgName }.toSet()
+            val installed = initialState.installed.filterTo(LinkedHashSet()) { it in validNames }
+            val failureCounts = initialState.failureCounts
+                .filterKeys { it in validNames }
+                .toMutableMap()
+            val ignored = initialState.ignored.filterTo(LinkedHashSet()) { it in validNames }
+
+            for (pkg in packages) {
+                if (isPackageBinaryPresent(binDir, pkg)) {
+                    installed += pkg.pkgName
+                    failureCounts.remove(pkg.pkgName)
+                    ignored -= pkg.pkgName
+                } else if ((failureCounts[pkg.pkgName] ?: 0) >= maxFailuresPerPackage && pkg.pkgName !in installed) {
+                    ignored += pkg.pkgName
+                }
+            }
+
+            // Preserve zero-overhead upgrade for users who already completed legacy full setup.
+            if (hasLegacyMarker && initialState.updatedAtMs == 0L) {
+                val allCoreBinsPresent = OpenmiPaths.REQUIRED_DEV_PACK_BINS.all { bin ->
+                    val f = File(binDir, bin)
+                    f.exists() && f.canExecute()
+                }
+                if (allCoreBinsPresent) {
+                    packages.forEach { installed += it.pkgName }
+                    failureCounts.clear()
+                    ignored.clear()
+                }
+            }
+
+            val pending = packages
+                .map { it.pkgName }
+                .filter { it !in installed && it !in ignored }
+
+            val normalized = PersistedDevPackState(
+                installed = installed,
+                failureCounts = failureCounts,
+                ignored = ignored,
+                updatedAtMs = if (installed != initialState.installed ||
+                    failureCounts != initialState.failureCounts ||
+                    ignored != initialState.ignored
+                ) {
+                    System.currentTimeMillis()
+                } else {
+                    initialState.updatedAtMs
+                },
+            )
+            return ResolvedDevPack(state = normalized, pending = pending)
+        }
+
+        fun parseDpkgInstalledPackages(output: String): Set<String> {
+            val installed = LinkedHashSet<String>()
+            for (rawLine in output.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                val tabIdx = line.indexOf('\t')
+                if (tabIdx <= 0) continue
+                val pkg = line.substring(0, tabIdx).trim()
+                val status = line.substring(tabIdx + 1).trim()
+                if (pkg.isNotEmpty() && status.equals("install ok installed", ignoreCase = true)) {
+                    installed += pkg
+                }
+            }
+            return installed
+        }
+
+        fun isNetworkUnavailableError(output: String): Boolean {
+            val lower = output.lowercase()
+            return lower.contains("temporary failure resolving") ||
+                lower.contains("could not resolve") ||
+                lower.contains("network is unreachable") ||
+                lower.contains("no address associated with hostname") ||
+                lower.contains("failed to fetch") && (
+                    lower.contains("could not connect") ||
+                        lower.contains("connection timed out") ||
+                        lower.contains("network is unreachable") ||
+                        lower.contains("temporary failure resolving") ||
+                        lower.contains("could not resolve")
+                    )
+        }
+
+        fun isDpkgLockError(output: String): Boolean {
+            val lower = output.lowercase()
+            return lower.contains("could not get lock") ||
+                lower.contains("unable to acquire the dpkg frontend lock") ||
+                lower.contains("is another process using it")
+        }
+
+        fun hasAptPackageLists(prefixDir: File): Boolean {
+            val listsDir = File(prefixDir, "var/lib/apt/lists")
+            val files = listsDir.listFiles() ?: return false
+            return files.any { f ->
+                f.isFile && f.length() > 0L && (
+                    f.name.endsWith("_Packages") ||
+                        f.name.endsWith("_Packages.lz4") ||
+                        f.name.endsWith("_Packages.gz") ||
+                        f.name.endsWith("_InRelease")
+                    )
+            }
+        }
+
+        /**
+         * Installs pending AI Dev Pack packages one-by-one in the background:
+         * - Skips packages already installed (persisted state, binaries on disk, or `dpkg-query`).
+         * - Persists state immediately after each package so early app closes resume cleanly.
+         * - Moves a failing package to the back of the queue so healthy packages install first.
+         * - Ignores any single package that keeps failing ([maxFailuresPerPackage] attempts)
+         *   instead of failing setup or retrying it forever.
+         * - Pauses cleanly without burning failure strikes when offline / network is unreachable.
+         */
+        suspend fun runDevPackQueue(
+            packages: List<DevPackPackage> = AI_DEV_PACK_PACKAGES,
+            initialState: PersistedDevPackState,
+            binDir: File,
+            hasLegacyMarker: Boolean = false,
+            hasCachedAptLists: () -> Boolean = { true },
+            maxFailuresPerPackage: Int = MAX_DEV_PACK_PACKAGE_FAILURES,
+            runShell: suspend (command: String, timeoutMs: Long, onOutput: ((String) -> Unit)?) -> ShellCommandResult,
+            onStatePersisted: (PersistedDevPackState) -> Unit,
+            onProgress: (DevPackState) -> Unit,
+            onDelay: suspend (Long) -> Unit = { delay(it) },
+        ): DevPackQueueOutcome {
+            val initialResolved = resolveInitialDevPackState(
+                packages = packages,
+                initialState = initialState,
+                binDir = binDir,
+                hasLegacyMarker = hasLegacyMarker,
+                maxFailuresPerPackage = maxFailuresPerPackage,
+            )
+            val installed = initialResolved.state.installed.toMutableSet()
+            val failureCounts = initialResolved.state.failureCounts.toMutableMap()
+            val ignored = initialResolved.state.ignored.toMutableSet()
+            val totalCount = packages.size
+
+            fun snapshot(): PersistedDevPackState = PersistedDevPackState(
+                installed = installed.toSet(),
+                failureCounts = failureCounts.toMap(),
+                ignored = ignored.toSet(),
+                updatedAtMs = System.currentTimeMillis(),
+            )
+
+            fun persist(): PersistedDevPackState {
+                val snap = snapshot()
+                onStatePersisted(snap)
+                return snap
+            }
+
+            if (initialResolved.pending.isEmpty()) {
+                val snap = if (initialResolved.state != initialState) persist() else initialResolved.state
+                onProgress(DevPackState.Complete(installed.toSet(), ignored.toSet()))
+                return DevPackQueueOutcome(finalState = snap, completed = true)
+            }
+
+            currentCoroutineContext().ensureActive()
+            onProgress(
+                DevPackState.Installing(
+                    currentPackage = null,
+                    completedCount = installed.size,
+                    totalCount = totalCount,
+                    installedPackages = installed.toSet(),
+                    ignoredPackages = ignored.toSet(),
+                    statusMessage = "Preparing package manager…",
+                ),
+            )
+            runShell(TERMUX_DPKG_REPAIR_COMMAND, 180_000L, null)
+
+            currentCoroutineContext().ensureActive()
+            val queryRes = runShell(buildDpkgQueryCommand(packages.map { it.pkgName }), 30_000L, null)
+            val dpkgInstalled = parseDpkgInstalledPackages(queryRes.output)
+            var discoveredAny = false
+            for (pkg in packages) {
+                if (pkg.pkgName in dpkgInstalled && pkg.pkgName !in installed) {
+                    installed += pkg.pkgName
+                    failureCounts.remove(pkg.pkgName)
+                    ignored -= pkg.pkgName
+                    discoveredAny = true
+                }
+            }
+            if (discoveredAny) {
+                persist()
+            }
+
+            val pendingAfterQuery = packages
+                .map { it.pkgName }
+                .filter { it !in installed && it !in ignored }
+            if (pendingAfterQuery.isEmpty()) {
+                val snap = persist()
+                onProgress(DevPackState.Complete(installed.toSet(), ignored.toSet()))
+                return DevPackQueueOutcome(finalState = snap, completed = true)
+            }
+
+            currentCoroutineContext().ensureActive()
+            onProgress(
+                DevPackState.Installing(
+                    currentPackage = null,
+                    completedCount = installed.size,
+                    totalCount = totalCount,
+                    installedPackages = installed.toSet(),
+                    ignoredPackages = ignored.toSet(),
+                    statusMessage = "Updating Termux package lists…",
+                ),
+            )
+            val updateRes = runShell(TERMUX_APT_UPDATE_COMMAND, 180_000L, null)
+            if (updateRes.exitCode != 0 && (isNetworkUnavailableError(updateRes.output) || !hasCachedAptLists())) {
+                val reason = "Waiting for internet connection to install AI Dev Pack"
+                onProgress(
+                    DevPackState.Paused(
+                        installedPackages = installed.toSet(),
+                        pendingPackages = pendingAfterQuery,
+                        ignoredPackages = ignored.toSet(),
+                        reason = reason,
+                    ),
+                )
+                return DevPackQueueOutcome(finalState = snapshot(), completed = false, pauseReason = reason)
+            }
+
+            val queue = ArrayDeque(pendingAfterQuery)
+            var lockRetriesInRun = 0
+            while (queue.isNotEmpty()) {
+                currentCoroutineContext().ensureActive()
+                val pkgName = queue.removeFirst()
+                if (pkgName in installed || pkgName in ignored) continue
+
+                val stepNum = (installed.size + 1).coerceAtMost(totalCount)
+                onProgress(
+                    DevPackState.Installing(
+                        currentPackage = pkgName,
+                        completedCount = installed.size,
+                        totalCount = totalCount,
+                        installedPackages = installed.toSet(),
+                        ignoredPackages = ignored.toSet(),
+                        statusMessage = "Installing $pkgName ($stepNum/$totalCount)…",
+                    ),
+                )
+
+                val res = runShell(
+                    buildSinglePackageInstallCommand(pkgName),
+                    180_000L,
+                ) { chunk ->
+                    val lastLine = chunk.lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() }
+                    if (!lastLine.isNullOrBlank()) {
+                        onProgress(
+                            DevPackState.Installing(
+                                currentPackage = pkgName,
+                                completedCount = installed.size,
+                                totalCount = totalCount,
+                                installedPackages = installed.toSet(),
+                                ignoredPackages = ignored.toSet(),
+                                statusMessage = "$pkgName: ${lastLine.take(72)}",
+                            ),
+                        )
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+
+                if (res.exitCode == 0) {
+                    installed += pkgName
+                    failureCounts.remove(pkgName)
+                    ignored -= pkgName
+                    lockRetriesInRun = 0
+                    persist()
+                } else if (isNetworkUnavailableError(res.output)) {
+                    val remaining = listOf(pkgName) + queue.toList()
+                    val reason = "Waiting for internet connection to finish AI Dev Pack"
+                    onProgress(
+                        DevPackState.Paused(
+                            installedPackages = installed.toSet(),
+                            pendingPackages = remaining,
+                            ignoredPackages = ignored.toSet(),
+                            reason = reason,
+                        ),
+                    )
+                    return DevPackQueueOutcome(finalState = snapshot(), completed = false, pauseReason = reason)
+                } else if (isDpkgLockError(res.output) && lockRetriesInRun < 3) {
+                    lockRetriesInRun++
+                    queue.addLast(pkgName)
+                    onDelay(3_000L)
+                } else {
+                    // Repair dpkg/apt after a single package failure so it never blocks subsequent packages.
+                    runShell(TERMUX_DPKG_REPAIR_COMMAND, 120_000L, null)
+                    val nextFailures = (failureCounts[pkgName] ?: 0) + 1
+                    failureCounts[pkgName] = nextFailures
+                    if (nextFailures >= maxFailuresPerPackage) {
+                        ignored += pkgName
+                        persist()
+                    } else {
+                        persist()
+                        queue.addLast(pkgName)
+                        if (queue.size == 1) {
+                            onDelay(1_500L)
+                        }
+                    }
+                }
+            }
+
+            val finalSnap = persist()
+            onProgress(DevPackState.Complete(installed.toSet(), ignored.toSet()))
+            return DevPackQueueOutcome(finalState = finalSnap, completed = true)
+        }
 
         fun isElfHeader(header: ByteArray, length: Int = header.size): Boolean =
             length >= 4 &&

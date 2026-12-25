@@ -14,10 +14,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.minetallest.openmi.termux.BootstrapState
+import com.minetallest.openmi.termux.DevPackState
+import com.minetallest.openmi.termux.OpenmiBootstrapManager
 
 /**
  * First-time onboarding screen asking the user to download and set up Openmi's
- * native Termux Linux bootstrap (`app.openmi`, zero PRoot overhead).
+ * native Termux Linux core (`app.openmi`, zero PRoot overhead). The AI Dev Pack
+ * installs automatically in the background once core is ready.
  */
 @Composable
 fun LinuxSetupScreen(
@@ -26,13 +29,16 @@ fun LinuxSetupScreen(
 ) {
     val cs = MaterialTheme.colorScheme
     val state by vm.bootstrapState.collectAsState()
+    val devPackState by vm.devPackState.collectAsState()
     var showCustomUrl by remember { mutableStateOf(false) }
     var customUrl by remember { mutableStateOf("") }
 
     val isBusy = state is BootstrapState.Downloading ||
         state is BootstrapState.Extracting ||
         state is BootstrapState.Configuring
-    val baseAlreadyInstalled = vm.paths.isNativeTermuxInstalled && !vm.paths.isAiDevPackInstalled
+    val coreInstalled = remember(state, devPackState) { vm.paths.isNativeTermuxInstalled }
+    val hasCustomUrl = showCustomUrl && customUrl.isNotBlank()
+    val totalDevPackages = OpenmiBootstrapManager.AI_DEV_PACK_PACKAGES.size
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -98,50 +104,80 @@ fun LinuxSetupScreen(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(OpenmiLogoVector, null, tint = cs.primary, modifier = Modifier.size(18.dp))
                         Text(
-                            "Full Native AI Coding Environment",
+                            "Step 1: Termux Core (Fast Setup)",
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         )
                     }
                     Text(
-                        "Downloads Openmi's native Termux bootstrap for ${vm.paths.termuxArch} directly to your phone. Runs at full native speed with pkg/apt so you and the AI can install Python, Node.js, Git, Ripgrep, or any package anytime.",
+                        "Installs Openmi's native Termux Linux core for ${vm.paths.termuxArch} first so you can enter the app right away. Once core is ready, AI dev packages install automatically in the background while you use Openmi.",
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.onSurfaceVariant,
                     )
                 }
             }
 
-            // Required AI Dev Pack Card (always installed)
+            // Background AI Dev Pack Card
+            val devPackBadge = when (val ds = devPackState) {
+                is DevPackState.Installing -> "${ds.completedCount}/${ds.totalCount}"
+                is DevPackState.Complete -> if (ds.ignoredPackages.isEmpty()) "Ready" else "${ds.installedPackages.size}/$totalDevPackages"
+                is DevPackState.Paused -> "Paused"
+                DevPackState.Idle -> if (coreInstalled) "Queued" else "Background"
+            }
+            val devPackSubtitle = when (val ds = devPackState) {
+                is DevPackState.Installing -> ds.statusMessage
+                is DevPackState.Complete -> if (ds.ignoredPackages.isEmpty()) {
+                    "All $totalDevPackages tools installed and ready."
+                } else {
+                    "${ds.installedPackages.size}/$totalDevPackages installed · skipped failing: ${ds.ignoredPackages.joinToString(", ")}"
+                }
+                is DevPackState.Paused -> "${ds.reason} (${ds.installedPackages.size}/$totalDevPackages installed)"
+                DevPackState.Idle -> "git, curl, jq, python, nodejs, ripgrep, zip, unzip, openssh, nano — installs in background after core and resumes automatically if closed early."
+            }
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = cs.surfaceContainer,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Row(
+                Column(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(Sym.Build, null, tint = cs.primary, modifier = Modifier.size(20.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "AI Dev Pack (Required)",
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                        )
-                        Text(
-                            "git, curl, jq, python, nodejs, ripgrep, zip, unzip, openssh, nano",
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                            color = cs.onSurfaceVariant,
-                        )
-                    }
-                    Surface(
-                        shape = Pill,
-                        color = cs.primaryContainer,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text(
-                            "Required",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = cs.onPrimaryContainer,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        Icon(Sym.Build, null, tint = cs.primary, modifier = Modifier.size(20.dp))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "Step 2: AI Dev Pack (Background)",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            )
+                            Text(
+                                devPackSubtitle,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = if (devPackState is DevPackState.Idle) FontFamily.Monospace else FontFamily.Default,
+                                ),
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
+                        Surface(
+                            shape = Pill,
+                            color = cs.primaryContainer,
+                        ) {
+                            Text(
+                                devPackBadge,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = cs.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                    if (devPackState is DevPackState.Installing) {
+                        val ds = devPackState as DevPackState.Installing
+                        val frac = if (ds.totalCount > 0) ds.completedCount.toFloat() / ds.totalCount.toFloat() else 0f
+                        LinearWavyProgressIndicator(
+                            progress = { frac.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                 }
@@ -171,25 +207,25 @@ fun LinuxSetupScreen(
                 )
             }
 
-            // Live Progress / Error Card
+            // Live Progress / Error Card (Core Bootstrap)
             when (val st = state) {
                 is BootstrapState.Downloading -> {
                     SetupProgressCard(
-                        title = "Downloading Termux Bootstrap…",
+                        title = "Downloading Termux Core…",
                         subtitle = st.message,
                         progress = st.progress,
                     )
                 }
                 is BootstrapState.Extracting -> {
                     SetupProgressCard(
-                        title = "Unpacking Termux Prefix…",
+                        title = "Unpacking Termux Core…",
                         subtitle = st.message,
                         progress = st.progress,
                     )
                 }
                 is BootstrapState.Configuring -> {
                     SetupProgressCard(
-                        title = "Patching & Installing Packages…",
+                        title = "Configuring Termux Core…",
                         subtitle = st.message,
                         progress = null,
                     )
@@ -219,29 +255,59 @@ fun LinuxSetupScreen(
 
             Spacer(Modifier.height(4.dp))
 
-            // Primary CTA (Termux + AI Dev Pack are required)
+            val devPackCanRetry = coreInstalled && !hasCustomUrl && (
+                devPackState is DevPackState.Paused ||
+                    (devPackState is DevPackState.Complete && (devPackState as DevPackState.Complete).ignoredPackages.isNotEmpty())
+                )
+            val devPackInstalling = coreInstalled && !hasCustomUrl && devPackState is DevPackState.Installing
+
+            // Primary CTA: installs core first, then kicks off AI Dev Pack in background
             Button(
                 onClick = {
                     vm.haptic(H.MEDIUM)
-                    vm.installBootstrap(
-                        customUrl = customUrl.takeIf { showCustomUrl && it.isNotBlank() },
-                        installDevPack = true,
-                    )
+                    when {
+                        devPackCanRetry -> {
+                            vm.retryAiDevPack(includeIgnored = true)
+                            if (canDismiss) vm.showLinuxSetup = false
+                        }
+                        else -> {
+                            vm.installBootstrap(
+                                customUrl = customUrl.takeIf { hasCustomUrl },
+                                installDevPack = true,
+                            )
+                        }
+                    }
                 },
-                enabled = !isBusy,
+                enabled = !isBusy && !devPackInstalling,
                 shapes = ButtonDefaults.shapes(),
                 modifier = Modifier.fillMaxWidth().height(52.dp),
             ) {
-                Icon(Sym.Download, null, Modifier.size(18.dp))
+                Icon(if (devPackCanRetry) Sym.Refresh else Sym.Download, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(
                     when {
-                        isBusy -> "Setting up Termux & AI Dev Pack…"
-                        baseAlreadyInstalled -> "Install Required AI Dev Pack"
-                        else -> "Download & Set Up Termux + AI Dev Pack (${vm.paths.termuxArch})"
+                        isBusy -> "Installing Termux Core…"
+                        devPackInstalling -> "AI Dev Pack Installing in Background…"
+                        devPackCanRetry -> "Retry AI Dev Pack in Background"
+                        coreInstalled && hasCustomUrl -> "Reinstall Termux Core from URL"
+                        coreInstalled -> "Repair Termux Core"
+                        else -> "Install Termux Core (${vm.paths.termuxArch})"
                     },
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                 )
+            }
+
+            if (canDismiss && !isBusy && devPackInstalling) {
+                FilledTonalButton(
+                    onClick = { vm.haptic(H.LIGHT); vm.showLinuxSetup = false },
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                ) {
+                    Text(
+                        "Continue Using Openmi",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                }
             }
 
             Spacer(Modifier.height(12.dp))

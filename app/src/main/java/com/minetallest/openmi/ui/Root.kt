@@ -134,7 +134,7 @@ fun OpenmiRoot(
                             val fast = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
                             val bootstrapState by vm.bootstrapState.collectAsState()
                             val linuxReady = remember(bootstrapState, s.linuxSetupCompleted) {
-                                vm.paths.isFullLinuxSetupReady
+                                vm.paths.isCoreLinuxSetupReady
                             }
                             val needsLinuxSetup = session.isSignedIn && (!linuxReady || vm.showLinuxSetup)
                             val rootStage = when {

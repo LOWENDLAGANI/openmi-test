@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.minetallest.openmi.termux.BootstrapState
+import com.minetallest.openmi.termux.DevPackState
 import com.termux.terminal.TerminalSession
 import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
@@ -35,6 +36,7 @@ fun TerminalScreen(
     val cs = MaterialTheme.colorScheme
     val s by vm.settings.collectAsState()
     val bootstrapState by vm.bootstrapState.collectAsState()
+    val devPackState by vm.devPackState.collectAsState()
     val svc by vm.terminalService.collectAsState()
     val sessions by (svc?.sessions ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
     val activeIdx by (svc?.activeSessionIndex ?: remember { kotlinx.coroutines.flow.MutableStateFlow(0) }).collectAsState()
@@ -171,6 +173,49 @@ fun TerminalScreen(
                         )
                         TextButton(onClick = { vm.dismissBootstrapWarning() }) {
                             Text("Dismiss")
+                        }
+                    }
+                }
+            }
+            is BootstrapState.Ready -> {
+                val devPack = devPackState
+                if (devPack is DevPackState.Installing) {
+                    val progress = if (devPack.totalCount > 0) {
+                        devPack.completedCount.toFloat() / devPack.totalCount.toFloat()
+                    } else {
+                        0f
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = cs.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(Sym.Build, null, Modifier.size(16.dp), tint = cs.primary)
+                                Text(
+                                    "AI Dev Pack (background): ${devPack.statusMessage}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = cs.onSurfaceVariant,
+                                    maxLines = 1,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    "${devPack.completedCount}/${devPack.totalCount}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = cs.primary,
+                                )
+                            }
+                            LinearWavyProgressIndicator(
+                                progress = { progress.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
                     }
                 }
@@ -343,7 +388,7 @@ private fun BootstrapInstallerCard(
                     Button(onClick = onInstall, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth()) {
                         Icon(if (state is BootstrapState.Error) Sym.Refresh else Sym.Download, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (state is BootstrapState.Error) "Retry Setup" else "Set Up Termux & AI Dev Pack")
+                        Text(if (state is BootstrapState.Error) "Retry Setup" else "Set Up Termux Core")
                     }
                 }
             }

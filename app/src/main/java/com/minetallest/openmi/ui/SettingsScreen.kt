@@ -48,6 +48,7 @@ fun SettingsScreen(
     val s by vm.settings.collectAsState()
     val session by vm.session.collectAsState()
     val updateState by vm.updateState.collectAsState()
+    val devPackState by vm.devPackState.collectAsState()
 
     Column(
         Modifier
@@ -534,11 +535,29 @@ fun SettingsScreen(
                         )
                     },
                 )
+                val linuxSubtitle = buildString {
+                    append(vm.paths.termuxArch)
+                    append(" · ")
+                    if (!vm.paths.isBootstrapInstalled) {
+                        append("not installed")
+                    } else {
+                        append(vm.paths.installedDistroId.ifBlank { "installed" })
+                        when (val ds = devPackState) {
+                            is com.minetallest.openmi.termux.DevPackState.Installing ->
+                                append(" · AI Dev Pack ${ds.completedCount}/${ds.totalCount}")
+                            is com.minetallest.openmi.termux.DevPackState.Complete ->
+                                append(" · AI Dev Pack ready")
+                            is com.minetallest.openmi.termux.DevPackState.Paused ->
+                                append(" · AI Dev Pack paused")
+                            else -> Unit
+                        }
+                    }
+                }
                 SettingRow(
                     i = 1, n = 5,
                     icon = Sym.Download, iconColor = cs.primary,
                     title = "Linux Environment",
-                    subtitle = "${vm.paths.termuxArch} · ${if (vm.paths.isBootstrapInstalled) vm.paths.installedDistroId.ifBlank { "installed" } else "not installed"}",
+                    subtitle = linuxSubtitle,
                     onClick = { vm.openLinuxSetup() },
                 )
                 SettingRow(

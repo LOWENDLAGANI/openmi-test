@@ -10,9 +10,14 @@ import com.minetallest.openmi.agent.ToolExecutionOutput
 import com.minetallest.openmi.data.ChatMessage
 import com.minetallest.openmi.data.ChatStreamEvent
 import com.minetallest.openmi.data.ToolExecutionItem
+import com.minetallest.openmi.termux.DevPackPackage
+import com.minetallest.openmi.termux.DevPackState
 import com.minetallest.openmi.termux.OpenmiBootstrapManager
 import com.minetallest.openmi.termux.OpenmiShellEngine
+import com.minetallest.openmi.termux.PersistedDevPackState
+import com.minetallest.openmi.termux.ShellCommandResult
 import com.minetallest.openmi.termux.TermuxPathPatcher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -391,5 +396,180 @@ class TermuxAndHarnessTest {
         }
         assertEquals(150, manyTools.tools.size)
         assertEquals(150, manyTools.segments.count { it.kind == ChatMessage.SEGMENT_TOOL })
+    }
+
+    @Test
+    fun devPackQueueInstallsHealthyPackagesAndIgnoresPersistentlyFailingPackage() = runBlocking {
+        val binDir = tmp.newFolder("devpack-bin-1")
+        val packages = listOf(
+            DevPackPackage("git", listOf("git")),
+            DevPackPackage("brokenpkg", listOf("broken")),
+            DevPackPackage("curl", listOf("curl")),
+            DevPackPackage("nano", listOf("nano")),
+        )
+        val attemptedInstalls = mutableListOf<String>()
+        var persisted = PersistedDevPackState()
+        val progressStates = mutableListOf<DevPackState>()
+
+        val outcome = OpenmiBootstrapManager.runDevPackQueue(
+            packages = packages,
+            initialState = persisted,
+            binDir = binDir,
+            maxFailuresPerPackage = 3,
+            runShell = { cmd, _, _ ->
+                val installedPkg = packages.map { it.pkgName }.firstOrNull { cmd.endsWith(" $it") }
+                if (installedPkg != null) {
+                    attemptedInstalls += installedPkg
+                    if (installedPkg == "brokenpkg") {
+                        ShellCommandResult(exitCode = 100, output = "E: Unable to locate package brokenpkg")
+                    } else {
+                        ShellCommandResult(exitCode = 0, output = "Setting up $installedPkg")
+                    }
+                } else {
+                    ShellCommandResult(exitCode = 0, output = "")
+                }
+            },
+            onStatePersisted = { persisted = it },
+            onProgress = { progressStates += it },
+            onDelay = {},
+        )
+
+        assertTrue(outcome.completed)
+        assertEquals(setOf("git", "curl", "nano"), outcome.finalState.installed)
+        assertEquals(setOf("brokenpkg"), outcome.finalState.ignored)
+        // Healthy packages installed before brokenpkg exhausted all 3 retries
+        assertEquals(listOf("git", "brokenpkg", "curl", "nano", "brokenpkg", "brokenpkg"), attemptedInstalls)
+        assertTrue(progressStates.last() is DevPackState.Complete)
+
+        // Subsequent launch with persisted state should skip everything (including ignored brokenpkg)
+        var secondRunShellCalls = 0
+        val secondOutcome = OpenmiBootstrapManager.runDevPackQueue(
+            packages = packages,
+            initialState = persisted,
+            binDir = binDir,
+            maxFailuresPerPackage = 3,
+            runShell = { _, _, _ ->
+                secondRunShellCalls++
+                ShellCommandResult(exitCode = 0, output = "")
+            },
+            onStatePersisted = { persisted = it },
+            onProgress = {},
+            onDelay = {},
+        )
+        assertTrue(secondOutcome.completed)
+        assertEquals(0, secondRunShellCalls)
+    }
+
+    @Test
+    fun devPackQueueResumesUnfinishedPackagesAfterEarlyCloseAndDpkgQuery() = runBlocking {
+        val binDir = tmp.newFolder("devpack-bin-2")
+        val packages = listOf(
+            DevPackPackage("git", listOf("git")),
+            DevPackPackage("curl", listOf("curl")),
+            DevPackPackage("jq", listOf("jq")),
+            DevPackPackage("python", listOf("python")),
+            DevPackPackage("nano", listOf("nano")),
+        )
+        var persisted = PersistedDevPackState()
+
+        // Run 1: git & curl install, then app closes early while jq is installing
+        val cancelled = runCatching {
+            OpenmiBootstrapManager.runDevPackQueue(
+                packages = packages,
+                initialState = persisted,
+                binDir = binDir,
+                runShell = { cmd, _, _ ->
+                    when {
+                        cmd.endsWith(" git") || cmd.endsWith(" curl") -> ShellCommandResult(exitCode = 0, output = "ok")
+                        cmd.endsWith(" jq") -> throw CancellationException("App closed early")
+                        else -> ShellCommandResult(exitCode = 0, output = "")
+                    }
+                },
+                onStatePersisted = { persisted = it },
+                onProgress = {},
+                onDelay = {},
+            )
+        }
+        assertTrue(cancelled.exceptionOrNull() is CancellationException)
+        assertEquals(setOf("git", "curl"), persisted.installed)
+        assertTrue(persisted.ignored.isEmpty())
+        assertTrue(persisted.failureCounts.isEmpty())
+
+        // Run 2: dpkg-query reports jq already finished before kill; only python & nano should install
+        val run2Installed = mutableListOf<String>()
+        val run2Outcome = OpenmiBootstrapManager.runDevPackQueue(
+            packages = packages,
+            initialState = persisted,
+            binDir = binDir,
+            runShell = { cmd, _, _ ->
+                when {
+                    cmd.startsWith("dpkg-query") -> ShellCommandResult(
+                        exitCode = 0,
+                        output = "git\tinstall ok installed\ncurl\tinstall ok installed\njq\tinstall ok installed\npython\tdeinstall ok config-files\n",
+                    )
+                    else -> {
+                        val pkg = packages.map { it.pkgName }.firstOrNull { cmd.endsWith(" $it") }
+                        if (pkg != null) run2Installed += pkg
+                        ShellCommandResult(exitCode = 0, output = "ok")
+                    }
+                }
+            },
+            onStatePersisted = { persisted = it },
+            onProgress = {},
+            onDelay = {},
+        )
+
+        assertTrue(run2Outcome.completed)
+        assertEquals(listOf("python", "nano"), run2Installed)
+        assertEquals(setOf("git", "curl", "jq", "python", "nano"), run2Outcome.finalState.installed)
+    }
+
+    @Test
+    fun devPackQueuePausesOfflineWithoutBurningFailureStrikes() = runBlocking {
+        val binDir = tmp.newFolder("devpack-bin-3")
+        val packages = listOf(
+            DevPackPackage("git", listOf("git")),
+            DevPackPackage("curl", listOf("curl")),
+        )
+        var persisted = PersistedDevPackState()
+        val states = mutableListOf<DevPackState>()
+
+        val outcome = OpenmiBootstrapManager.runDevPackQueue(
+            packages = packages,
+            initialState = persisted,
+            binDir = binDir,
+            hasCachedAptLists = { false },
+            runShell = { cmd, _, _ ->
+                if (cmd == OpenmiBootstrapManager.TERMUX_APT_UPDATE_COMMAND) {
+                    ShellCommandResult(exitCode = 100, output = "Err:1 Temporary failure resolving 'packages-cf.termux.dev'")
+                } else {
+                    ShellCommandResult(exitCode = 0, output = "")
+                }
+            },
+            onStatePersisted = { persisted = it },
+            onProgress = { states += it },
+            onDelay = {},
+        )
+
+        assertFalse(outcome.completed)
+        assertTrue(states.last() is DevPackState.Paused)
+        assertTrue(outcome.finalState.ignored.isEmpty())
+        assertTrue(outcome.finalState.failureCounts.isEmpty())
+    }
+
+    @Test
+    fun devPackParsersHandleDpkgStatusNetworkAndLockErrors() {
+        val parsed = OpenmiBootstrapManager.parseDpkgInstalledPackages(
+            """
+            git	install ok installed
+            curl	install ok half-configured
+            jq	deinstall ok config-files
+            python	install ok installed
+            """.trimIndent(),
+        )
+        assertEquals(setOf("git", "python"), parsed)
+        assertTrue(OpenmiBootstrapManager.isNetworkUnavailableError("Temporary failure resolving 'packages.termux.dev'"))
+        assertFalse(OpenmiBootstrapManager.isNetworkUnavailableError("E: Unable to locate package foo"))
+        assertTrue(OpenmiBootstrapManager.isDpkgLockError("E: Could not get lock /data/data/app.openmi/files/usr/var/lib/dpkg/lock-frontend"))
     }
 }
