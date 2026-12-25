@@ -6,7 +6,7 @@
 
 Openmi Android gives Android developers and students a native Kotlin AI coding agent with an on-device native Termux Linux shell. Clone repositories, run `git`, `python`, `node`, and tests, and ship fixes right from your phone — using your own API keys (BYOK) or **2M free starter tokens (no card required)**.
 
-> **Open Source Notice:** The client apps (`Openmi-Android`, `Openmi-Desktop`, `Openmi-cli`) are open source under the **MIT License**. The hosted Openmi Cloud backend is not open source.
+> **Open Source Notice:** Openmi Android is open source under the **GNU General Public License v3.0 (GPLv3)**. The separate Openmi client apps (`Openmi-Desktop`, `Openmi-cli`) are open source under the **MIT License**, and the web sandbox/docs under **GPL-3.0**. The hosted Openmi Cloud backend is not open source.
 
 ---
 
@@ -37,7 +37,7 @@ Openmi Android gives Android developers and students a native Kotlin AI coding a
 
 | Surface | Repository / Link | License | Description |
 |---|---|---|---|
-| **Android App** *(this repo)* | [`LOWENDLAGANI/Openmi-Android`](https://github.com/LOWENDLAGANI/Openmi-Android) | MIT | Native Kotlin Android coding agent with embedded Linux shell. |
+| **Android App** *(this repo)* | [`LOWENDLAGANI/Openmi-Android`](https://github.com/LOWENDLAGANI/Openmi-Android) | GPL-3.0 | Native Kotlin Android coding agent with embedded Linux shell. |
 | **Desktop App (Windows)** | [`LOWENDLAGANI/Openmi-Desktop`](https://github.com/LOWENDLAGANI/Openmi-Desktop) | MIT | Native Tauri v2 coding studio for Windows 10/11. |
 | **Terminal CLI / TUI** | [`LOWENDLAGANI/Openmi-cli`](https://github.com/LOWENDLAGANI/Openmi-cli) | MIT | Fast Rust (`ratatui`) TUI & headless CI agent. |
 | **Web Sandbox & Docs** | [openmi.space/try](https://www.openmi.space/try) & [openmi.space/docs](https://www.openmi.space/docs) | GPL-3.0 | Zero-signup GitHub Repo Chat, downloads, changelog, and status. |
@@ -58,4 +58,4 @@ Requires JDK 21 and Android SDK 37 / NDK 28.2. See [`.github/workflows/build-apk
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+GNU General Public License v3.0 — see [LICENSE](LICENSE). Third-party license notices, including the bundled Termux terminal modules, are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
