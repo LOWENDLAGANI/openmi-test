@@ -77,7 +77,6 @@ object ChatCompactionAndExport {
     const val RECENT_TAIL_TOKEN_BUDGET = 15_000
     const val RECENT_TAIL_CHARS = 52_500 // 15_000 * 3.5
     const val MIN_RECENT_MESSAGES = 4
-    const val MAX_ACTIVE_MESSAGES = 200
     const val PRUNED_TOOL_OUTPUT = "[Old tool output pruned - re-read file if needed]"
     const val MIN_TOOL_OUTPUT_PRUNE_CHARS = 200
     const val COMPACTED_SUMMARY_PREFIX = "[Compacted summary of"
@@ -147,8 +146,6 @@ object ChatCompactionAndExport {
         lastPromptTokens: Int? = null,
         lastPromptChars: Int? = null,
     ): Boolean {
-        val active = activeMessages(messages)
-        if (active.size > MAX_ACTIVE_MESSAGES) return true
         val estimated = estimateContextTokens(messages, lastPromptTokens, lastPromptChars)
         return estimated >= compactionThreshold(contextLimit)
     }
@@ -263,8 +260,7 @@ object ChatCompactionAndExport {
         val charsBefore = totalChars(active)
         val tokensBefore = estimateContextTokens(messages, lastPromptTokens, lastPromptChars)
         val threshold = compactionThreshold(contextLimit)
-        val countExceeded = active.size > MAX_ACTIVE_MESSAGES
-        if (!force && !forceStage2 && tokensBefore < threshold && !countExceeded) return null
+        if (!force && !forceStage2 && tokensBefore < threshold) return null
         if (active.isEmpty()) return null
 
         var tailStart = findRecentTailStart(active)
@@ -272,10 +268,6 @@ object ChatCompactionAndExport {
             // Overflow/manual fallback: keep the recent floor when possible, otherwise fold
             // everything into the checkpoint.
             tailStart = if (active.size > MIN_RECENT_MESSAGES) fallbackMessageTailStart(active) else active.size
-        } else if (tailStart <= 0 && countExceeded && active.size > MIN_RECENT_MESSAGES) {
-            // Message-count guard fallback for long chats of tiny messages that never hit the
-            // 15k-token recent-tail budget.
-            tailStart = fallbackMessageTailStart(active)
         }
         if (tailStart < 0 || tailStart > active.size) tailStart = 0
         if (tailStart <= 0) {
@@ -310,7 +302,7 @@ object ChatCompactionAndExport {
             if (m.compacted) m else prunedActive[activeIdx++]
         }
 
-        val needsSummary = forceStage2 || force || tokensAfterPrune >= threshold || countExceeded
+        val needsSummary = forceStage2 || force || tokensAfterPrune >= threshold
         return PreparedCompaction(
             originalMessages = messages,
             messagesBefore = active.size,
@@ -588,8 +580,7 @@ object ChatCompactionAndExport {
         }
         val threshold = compactionThreshold(contextLimit)
         val firstNonSystem = firstNonSystemIndex(messages)
-        val activeCount = messages.count { wireRole(it) != "system" }
-        val triggered = forceSummary || tokensBefore >= threshold || activeCount > MAX_ACTIVE_MESSAGES
+        val triggered = forceSummary || tokensBefore >= threshold
         if (!triggered || messages.isEmpty()) {
             return WireCompactionResult(
                 messages = messages,
@@ -607,10 +598,6 @@ object ChatCompactionAndExport {
             // Overflow retry fallback: no clean boundary leaves an older prefix, so fold all
             // non-system context into the checkpoint and let the retried request proceed.
             tailStart = messages.size
-        } else if (tailStart <= firstNonSystem && activeCount > MAX_ACTIVE_MESSAGES) {
-            val raw = (messages.size - MIN_RECENT_MESSAGES).coerceIn(firstNonSystem + 1, messages.size - 1)
-            val aligned = alignWireCutPoint(messages, raw)
-            tailStart = if (aligned > firstNonSystem) aligned else raw
         }
         if (tailStart <= firstNonSystem) {
             return WireCompactionResult(
@@ -628,7 +615,7 @@ object ChatCompactionAndExport {
         val totalAfterPrune = wireTotalChars(prune.messages)
         val tokensAfterPrune = (tokensBefore - estimateTokens(prune.savedChars))
             .coerceAtLeast(estimateTokens(totalAfterPrune))
-        val needsSummary = forceSummary || tokensAfterPrune >= threshold || activeCount > MAX_ACTIVE_MESSAGES
+        val needsSummary = forceSummary || tokensAfterPrune >= threshold
         if (!needsSummary) {
             return WireCompactionResult(
                 messages = prune.messages,

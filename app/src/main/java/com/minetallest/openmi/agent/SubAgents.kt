@@ -11,8 +11,6 @@ import kotlinx.serialization.json.put
 object SubAgents {
     val EXPLORE_TOOLS = listOf("read_file", "list_dir", "grep", "glob", "web_fetch", "web_search")
     val RESEARCHER_TOOLS = listOf("web_search", "web_fetch", "mcp__openmi__browser", "read_file", "grep", "glob")
-    const val MAX_SUBAGENT_ITERATIONS = 25
-    const val MAX_RESEARCHER_ITERATIONS = 15
     const val MAX_SUMMARY_CHARS = 16_000
     /** Max sub-agents running concurrently within one turn. */
     const val MAX_PARALLEL = 5

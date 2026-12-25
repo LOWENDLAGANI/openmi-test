@@ -128,7 +128,6 @@ object SwarmSpec {
     }
 
     const val MAX_PARALLEL_WORKERS = 6
-    const val MAX_WORKER_ITERATIONS = 30
     const val MAX_WORKER_SUMMARY_CHARS = 16_000
     const val MAX_WORKER_TOOL_RESULT_CHARS = 10_000
     const val MAX_WORKER_HISTORY_CHARS = 140_000

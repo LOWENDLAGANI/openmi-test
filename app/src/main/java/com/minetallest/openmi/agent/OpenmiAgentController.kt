@@ -1012,7 +1012,6 @@ class OpenmiAgentController(
         )
         val cfg = RunConfig(
             allowedTools = allowedTools,
-            maxIterations = SwarmSpec.MAX_WORKER_ITERATIONS,
             toolResultCap = SwarmSpec.MAX_WORKER_TOOL_RESULT_CHARS,
             maxHistoryChars = SwarmSpec.MAX_WORKER_HISTORY_CHARS,
             finalizeOnFailure = true,
@@ -1164,7 +1163,6 @@ class OpenmiAgentController(
         }
         val cfg = RunConfig(
             allowedTools = allowed,
-            maxIterations = if (isResearcher) SubAgents.MAX_RESEARCHER_ITERATIONS else SubAgents.MAX_SUBAGENT_ITERATIONS,
             toolResultCap = SubAgents.MAX_TOOL_RESULT_CHARS,
             maxHistoryChars = SubAgents.MAX_HISTORY_CHARS,
             finalizeOnFailure = true,

@@ -26,7 +26,8 @@ data class AgentRunResult(val finalText: String, val requests: Int, val error: S
 data class RunConfig(
     /** null = no restriction (main agent). */
     val allowedTools: List<String>? = null,
-    val maxIterations: Int = Int.MAX_VALUE,
+    /** null = unlimited turns; only set by tests/callers that explicitly need a cap. */
+    val maxIterations: Int? = null,
     val toolResultCap: Int? = null,
     val maxHistoryChars: Int? = null,
     /** On error/iteration limit, ask once (tool-free) for a summary of what was found. */
@@ -186,8 +187,9 @@ class OpenmiAgentRunner(
         val contextLimit = cfg.modelContextLimit ?: cfg.contextLimit ?: ChatCompactionAndExport.FALLBACK_CONTEXT_LIMIT
 
         while (true) {
-            if (iteration >= cfg.maxIterations) {
-                failure = "Sub-agent reached the iteration limit (${cfg.maxIterations})."
+            val maxIterations = cfg.maxIterations
+            if (maxIterations != null && iteration >= maxIterations) {
+                failure = "Agent reached the iteration limit ($maxIterations)."
                 break
             }
             iteration++

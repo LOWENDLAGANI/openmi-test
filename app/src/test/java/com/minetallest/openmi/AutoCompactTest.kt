@@ -319,26 +319,26 @@ class AutoCompactTest {
     }
 
     @Test
-    fun longTinyConversationCompactsByActiveMessageCountAndIgnoresArchived() {
-        val active = List(201) { i ->
+    fun longChatOfTinyMessagesHasNoHardMessageCountLimit() {
+        // More than 200 active messages must never trigger a count-based stop/compaction
+        // on its own; only the token budget decides when compaction runs.
+        val active = List(500) { i ->
             ChatMessage(
                 id = "m$i",
                 role = if (i % 2 == 0) "user" else "assistant",
                 content = "hi",
             )
         }
-        assertTrue(ChatCompactionAndExport.shouldAutoCompact(active, 128_000))
+        assertFalse(ChatCompactionAndExport.shouldAutoCompact(active, 128_000))
         val res = ChatCompactionAndExport.compactForContext(
             messages = active,
             contextLimit = 128_000,
             autoCompacted = true,
         )
-        assertTrue(res.usedSummary)
-        assertTrue(res.summarizedMessages > 0)
-        assertTrue(ChatCompactionAndExport.activeMessageCount(res.newMessages) <= 5)
-        assertTrue(res.newMessages.any { it.compacted })
+        assertFalse(res.changed)
+        assertEquals(500, ChatCompactionAndExport.activeMessageCount(res.newMessages))
 
-        // Archived messages remain in the UI list but never count toward the 200 message guard.
+        // Archived messages remain in the UI list but never contribute to context size.
         val withArchived = List(150) { i ->
             ChatMessage(id = "old$i", role = "user", content = "old", compacted = true)
         } + List(50) { i ->
@@ -346,6 +346,30 @@ class AutoCompactTest {
         }
         assertFalse(ChatCompactionAndExport.shouldAutoCompact(withArchived, 128_000))
         assertEquals(50, ChatCompactionAndExport.activeMessageCount(withArchived))
+    }
+
+    @Test
+    fun tokenBudgetCompactionRunsRepeatedlyAcrossUnlimitedRounds() {
+        val big = "x".repeat(100_000)
+        fun roundMessages(prefix: String) = List(6) { i ->
+            ChatMessage(
+                id = "$prefix$i",
+                role = if (i % 2 == 0) "user" else "assistant",
+                content = big,
+            )
+        }
+        var messages = roundMessages("r0_")
+        repeat(8) { round ->
+            val res = ChatCompactionAndExport.compactForContext(
+                messages = messages,
+                contextLimit = 128_000,
+                autoCompacted = true,
+            )
+            assertTrue(res.usedSummary)
+            assertTrue(res.summarizedMessages > 0)
+            assertTrue(res.newMessages.any { it.compacted })
+            messages = res.newMessages + roundMessages("r${round + 1}_")
+        }
     }
 
     @Test
